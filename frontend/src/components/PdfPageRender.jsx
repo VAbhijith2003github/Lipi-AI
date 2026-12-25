@@ -3,12 +3,15 @@ import * as pdfjsLib from 'pdfjs-dist';
 
 export function PdfPageRender({ pdfDoc, pageNum, zoomFactor, containerWidth, onPageVisible, setCalculatedScale, searchQuery }) {
   const canvasRef = useRef(null);
+  const textLayerRef = useRef(null);
   const pageRef = useRef(null);
   const renderTaskRef = useRef(null);
 
   useEffect(() => {
     if (!pdfDoc) return;
     let isMounted = true;
+    let textTask;
+    let renderTask;
 
     const renderPage = async () => {
       if (renderTaskRef.current) {
@@ -51,7 +54,14 @@ export function PdfPageRender({ pdfDoc, pageNum, zoomFactor, containerWidth, onP
           transform: transform,
         };
 
-        const renderTask = page.render(renderContext);
+        const textContainer = textLayerRef.current;
+        textContainer.replaceChildren();
+        textContainer.style.setProperty('--scale-factor', viewport.scale);
+        textTask = new pdfjsLib.TextLayer({ textContentSource: page.streamTextContent(), container: textContainer, viewport });
+        void textTask.render().catch(error => {
+          if (isMounted) console.error(`Page ${pageNum} text layer error:`, error);
+        });
+        renderTask = page.render(renderContext);
         renderTaskRef.current = renderTask;
         await renderTask.promise;
 
@@ -114,7 +124,7 @@ export function PdfPageRender({ pdfDoc, pageNum, zoomFactor, containerWidth, onP
           console.error(`Page ${pageNum} render error:`, err);
         }
       } finally {
-        renderTaskRef.current = null;
+        if (renderTaskRef.current === renderTask) renderTaskRef.current = null;
       }
     };
 
@@ -122,6 +132,7 @@ export function PdfPageRender({ pdfDoc, pageNum, zoomFactor, containerWidth, onP
 
     return () => {
       isMounted = false;
+      textTask?.cancel();
       if (renderTaskRef.current) {
         try {
           renderTaskRef.current.cancel();
@@ -151,8 +162,9 @@ export function PdfPageRender({ pdfDoc, pageNum, zoomFactor, containerWidth, onP
   }, [pageNum, onPageVisible]);
 
   return (
-    <div id={`pdf-page-${pageNum}`} ref={pageRef} className="pdf-page-wrapper">
-      <canvas ref={canvasRef} />
+    <div id={`pdf-page-${pageNum}`} ref={pageRef} className="pdf-page-wrapper" role="group" aria-label={`PDF page ${pageNum}`}>
+      <canvas ref={canvasRef} aria-hidden="true" />
+      <div className="textLayer" ref={textLayerRef} />
     </div>
   );
 }
