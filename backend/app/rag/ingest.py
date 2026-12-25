@@ -12,9 +12,7 @@ from app.rag.embeddings import get_embedder
 from app.config import CHROMA_PERSIST_DIR, CHROMA_COLLECTION_NAME, CHUNK_SIZE, CHUNK_OVERLAP, DOCLING_DEVICE
 from app.trace import session_tracer
 
-# Both Ollama (nomic-embed-text) and Gemini (with output_dimensionality=768) produce
-# 768-dimensional embeddings. Used for dimension validation without an API call.
-EXPECTED_EMBED_DIM = 768
+_index_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # Docling CPU-only singleton
@@ -90,13 +88,16 @@ def _load_index() -> dict:
             pass
     return {}
 
-def _save_index(filename: str, content_id: str) -> None:
+def _save_index(filename: str, mode: str, content_id: str) -> None:
     path = _index_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    idx = _load_index()
-    idx[filename] = content_id
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(idx, f, indent=2)
+    with _index_lock:
+        idx = _load_index()
+        idx[f"{mode}:{filename}"] = content_id
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as f:
+            json.dump(idx, f, indent=2)
+        os.replace(temporary, path)
 
 # ---------------------------------------------------------------------------
 # Collection factory (LangChain Chroma)
@@ -110,10 +111,9 @@ def get_vectorstore(filename: str = None, content_id: str = None, mode: str = "o
     else:
         if content_id:
             dir_key = content_id
-            _save_index(filename, dir_key)
         else:
             idx = _load_index()
-            dir_key = idx.get(filename, hashlib.md5(filename.encode("utf-8")).hexdigest())
+            dir_key = idx.get(f"{mode}:{filename}", idx.get(filename, hashlib.md5(filename.encode("utf-8")).hexdigest()))
 
         old_path = os.path.join(os.path.normpath(CHROMA_PERSIST_DIR), "docs", dir_key)
         path = os.path.join(os.path.normpath(CHROMA_PERSIST_DIR), "docs", mode, dir_key)
@@ -155,6 +155,20 @@ def ingest_document(file_path: str, extractor: str = "pymupdf", mode: str = "oll
         content_hash = _stream_md5(file_path)
         ev["content_hash"] = content_hash
 
+    from app.config import OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL
+    embed_config = (OLLAMA_BASE_URL, OLLAMA_EMBED_MODEL) if mode == "ollama" else ("gemini-embedding-001", 768)
+    index_fields = (filename, content_hash, extractor, mode, embed_config, CHUNK_SIZE, CHUNK_OVERLAP)
+    index_id = hashlib.sha256(repr(index_fields).encode()).hexdigest()
+    vectorstore = get_vectorstore(filename, content_id=index_id, mode=mode, api_key=api_key)
+    metadata = vectorstore._collection.metadata or {}
+    count = vectorstore._collection.count()
+    if not force and count > 0 and metadata.get("complete_chunks") == count:
+        embeddings = vectorstore._collection.peek(limit=1).get("embeddings")
+        if embeddings is not None and len(embeddings) > 0:
+            _save_index(filename, mode, index_id)
+            print(f"[Ingest] Reusing {count} chunks for '{filename}' ({mode}).")
+            return count
+
     page_chunks = None
     text = ""
 
@@ -165,7 +179,10 @@ def ingest_document(file_path: str, extractor: str = "pymupdf", mode: str = "oll
                     os.environ["TORCHDYNAMO_DISABLE"] = "1"
                     converter = _get_docling_converter()
                     result = converter.convert(file_path)
-                    text = result.document.export_to_markdown()
+                    page_chunks = [
+                        {"page": number, "text": result.document.export_to_markdown(page_no=number)}
+                        for number in sorted(result.document.pages)
+                    ]
                     ev["extractor_used"] = "docling"
                     del result
                     gc.collect()
@@ -195,7 +212,8 @@ def ingest_document(file_path: str, extractor: str = "pymupdf", mode: str = "oll
                     try:
                         from pypdf import PdfReader
                         reader = PdfReader(file_path)
-                        text = "\n".join(page.extract_text() or "" for page in reader.pages)
+                        page_chunks = [{"page": number, "text": page.extract_text() or ""}
+                                       for number, page in enumerate(reader.pages, 1)]
                         ev["extractor_used"] = "pypdf"
                     except Exception as pdf_err:
                         print(f"pypdf extraction failed: {pdf_err}")
@@ -218,33 +236,6 @@ def ingest_document(file_path: str, extractor: str = "pymupdf", mode: str = "oll
     if not chunk_objs:
         return 0
 
-    vectorstore = get_vectorstore(filename, content_id=content_hash, mode=mode, api_key=api_key)
-
-    if force:
-        import shutil
-        if hasattr(vectorstore, "_persist_directory") and vectorstore._persist_directory and os.path.exists(vectorstore._persist_directory):
-            try:
-                shutil.rmtree(vectorstore._persist_directory)
-            except Exception as e:
-                print(f"[Ingest] Warning: could not delete directory {vectorstore._persist_directory}: {e}")
-        vectorstore = get_vectorstore(filename, content_id=content_hash, mode=mode, api_key=api_key)
-    else:
-        try:
-            # Avoid checking if it exists directly on collection, Chroma doesn't have an easy way 
-            # to just count without fetching except via _collection
-            existing_count = vectorstore._collection.count()
-            if existing_count > 0:
-                peek_data = vectorstore._collection.peek(limit=1)
-                if peek_data and peek_data.get("embeddings") and len(peek_data["embeddings"]) > 0:
-                    coll_dim = len(peek_data["embeddings"][0])
-                    if coll_dim != EXPECTED_EMBED_DIM:
-                        print(f"[Ingest] Dimension mismatch detected for '{filename}' in mode '{mode}'. Expected {EXPECTED_EMBED_DIM}, got {coll_dim}. Re-indexing.")
-                        return ingest_document(file_path, extractor=extractor, mode=mode, api_key=api_key, force=True)
-                print(f"[Ingest] '{filename}' already has {existing_count} chunks for mode '{mode}'. Skipping.")
-                return existing_count
-        except Exception as e:
-            print(f"[Ingest] Error checking existing: {e}")
-
     # Convert chunks to LangChain Documents
     documents = []
     for i, item in enumerate(chunk_objs):
@@ -261,10 +252,9 @@ def ingest_document(file_path: str, extractor: str = "pymupdf", mode: str = "oll
 
     with session_tracer.log_event("ingest.store", file=filename, num_chunks=len(documents)) as ev:
         with _chroma_write_lock:
-            try:
+            vectorstore._collection.modify(metadata={"complete_chunks": 0})
+            if count:
                 vectorstore._collection.delete(where={"source": filename})
-            except Exception:
-                pass
 
             # We construct IDs manually to match original implementation
             ids = [f"{filename}_{i}" for i in range(len(documents))]
@@ -322,6 +312,10 @@ def ingest_document(file_path: str, extractor: str = "pymupdf", mode: str = "oll
                 print(f"[Ingest] Embedding batch {batch_num}/{total_batches} ({len(batch_docs)} chunks)…")
                 _add_batch_with_retry(batch_docs, batch_ids, batch_num)
 
+            if vectorstore._collection.count() != len(documents):
+                raise RuntimeError("Indexing did not store every chunk.")
+            vectorstore._collection.modify(metadata={"complete_chunks": len(documents)})
+            _save_index(filename, mode, index_id)
             ev["collection_path"] = str(CHROMA_PERSIST_DIR)
 
     try:
@@ -331,3 +325,28 @@ def ingest_document(file_path: str, extractor: str = "pymupdf", mode: str = "oll
         pass
 
     return len(documents)
+
+
+def clear_vector_stores():
+    from pathlib import Path
+    import chromadb
+
+    root = Path(CHROMA_PERSIST_DIR)
+    failures = []
+    for database in root.rglob("chroma.sqlite3"):
+        try:
+            client = chromadb.PersistentClient(path=str(database.parent))
+            names = {item if isinstance(item, str) else item.name for item in client.list_collections()}
+            if CHROMA_COLLECTION_NAME in names:
+                client.delete_collection(CHROMA_COLLECTION_NAME)
+            names = {item if isinstance(item, str) else item.name for item in client.list_collections()}
+            if CHROMA_COLLECTION_NAME in names:
+                failures.append("vector indexes")
+        except Exception:
+            failures.append("vector indexes")
+    try:
+        with _index_lock:
+            (root / "collection_index.json").unlink(missing_ok=True)
+    except OSError:
+        failures.append("vector index metadata")
+    return failures

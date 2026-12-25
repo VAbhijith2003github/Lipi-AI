@@ -31,7 +31,8 @@ let backendProcess = null;
 
 function isTrustedRenderer(event) {
   const url = event.senderFrame?.url || '';
-  return url.startsWith('file:') || (isDev && url.startsWith('http://localhost:5173'));
+  return isDev ? URL.canParse(url) && new URL(url).origin === 'http://localhost:5173'
+    : url === require('url').pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href;
 }
 
 function getPdfPathFromArgs() {
@@ -51,6 +52,14 @@ function getPdfPathFromArgs() {
 }
 
 // ---- IPC Handlers ----
+ipcMain.handle('desktop-session', async (event) => {
+  if (!isTrustedRenderer(event)) throw new Error('Untrusted renderer.');
+  const dataDirectory = isDev
+    ? path.join(__dirname, '..', '..', 'backend')
+    : path.join(process.env.APPDATA || app.getPath('home'), 'LipiAI');
+  return fs.promises.readFile(path.join(dataDirectory, '.desktop-session'), 'utf8');
+});
+
 ipcMain.handle('get-open-file-arg', () => {
   return getPdfPathFromArgs();
 });

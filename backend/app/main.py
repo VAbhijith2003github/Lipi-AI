@@ -25,11 +25,17 @@ import os
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.routes import upload, chat
-from app.config import UPLOAD_DIR, OLLAMA_BASE_URL, OLLAMA_CHAT_MODEL, OLLAMA_EMBED_MODEL
+from app.config import (
+    UPLOAD_DIR,
+    OLLAMA_BASE_URL,
+    OLLAMA_CHAT_MODEL,
+    OLLAMA_EMBED_MODEL,
+)
 from app.trace import session_tracer
+from app.desktop_security import require_session, start_session
 
 
 # ---- Background Warmup Tasks & Status ----
@@ -57,6 +63,7 @@ async def _warmup_task():
     with session_tracer.log_event("warmup.chroma_init") as ev:
         try:
             from app.rag.ingest import get_vectorstore
+
             get_vectorstore()
             print("[Warmup] Vector Database (Chroma) initialized successfully.")
             ev["status"] = "ok"
@@ -75,12 +82,15 @@ async def _warmup_task():
 
     warmup_status["is_warming_up"] = False
     warmup_status["is_complete"] = True
-    print("[Warmup] Background warmup complete (models will load lazily to preserve VRAM).")
+    print(
+        "[Warmup] Background warmup complete (models will load lazily to preserve VRAM)."
+    )
 
 
 # ---- Modern lifespan context manager (replaces deprecated @app.on_event) ----
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    start_session()
     # Startup: create directories and fire off warmup
     print("[Server] Lipi AI backend starting up…")
     try:
@@ -126,10 +136,10 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://localhost:5173",   # Vite dev server
-        "http://localhost:3000",   # CRA / alternate dev server
-        "http://localhost:8000",   # Self (docs, health check)
-        "null",                    # Electron file:// protocol sends Origin: null
+        "http://localhost:5173",  # Vite dev server
+        "http://localhost:3000",  # CRA / alternate dev server
+        "http://localhost:8000",  # Self (docs, health check)
+        "null",  # Electron file:// protocol sends Origin: null
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -137,8 +147,8 @@ app.add_middleware(
 )
 
 # ---- Register route modules ----
-app.include_router(upload.router, prefix="/api", tags=["Upload"])
-app.include_router(chat.router, prefix="/api", tags=["Chat"])
+app.include_router(upload.router, prefix="/api", dependencies=[Depends(require_session)], tags=["Upload"])
+app.include_router(chat.router, prefix="/api", dependencies=[Depends(require_session)], tags=["Chat"])
 
 
 # ---- Root endpoint (health check) ----

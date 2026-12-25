@@ -28,12 +28,27 @@ def _trim_to_budget(
         kept.sort(key=lambda p: (p[1].get("page", 1), p[1].get("chunk_index", 0)))
     return kept
 
-def invalidate_chunk_count_cache(filename: str) -> None:
-    keys_to_remove = [k for k in _chunk_count_cache if k[0] == filename]
+def invalidate_chunk_count_cache(filename: str | None) -> None:
+    keys_to_remove = [k for k in _chunk_count_cache if filename is None or k[0] == filename]
     for k in keys_to_remove:
         _chunk_count_cache.pop(k, None)
 
-def retrieve_context(query: str, filename: str = None, k: int = None, mode: str = "ollama", api_key: str = None) -> str:
+def format_context(pairs, filename, source_pages):
+    passages = []
+    for content, metadata in pairs:
+        page = metadata.get("page", 1)
+        section = metadata.get("section", "General")
+        if source_pages is not None:
+            source_id = metadata["chunk_index"] + 1
+            source_pages[source_id] = page
+            body = content.partition("\n")[2] if content.startswith("[Page ") else content
+            passages.append(f"[Source {source_id}]\n{body}")
+        else:
+            passages.append(f"[{filename or metadata.get('source', 'Document')} | Page {page} | Section: {section}]\n{content}")
+    return "\n\n".join(passages)
+
+
+def retrieve_context(query: str, filename: str = None, k: int = None, mode: str = "ollama", api_key: str = None, *, source_pages: dict[int, int] | None = None) -> str:
     """
     Retrieve document context from Chroma via LangChain Retriever, scoped to the active document.
     """
@@ -72,27 +87,15 @@ def retrieve_context(query: str, filename: str = None, k: int = None, mode: str 
                     if 0 < total_chunks <= FULL_DOC_CHUNK_THRESHOLD:
                         print(f"[Retriever] Full-doc strategy for '{filename}'.")
                         
-                        retriever = vectorstore.as_retriever(
-                            search_kwargs={"k": total_chunks, "filter": {"source": filename}}
-                        )
-                        # We just do a dummy query to get all sorted by page/index
-                        # Actually a similarity search will return them ordered by relevance.
-                        # Wait, as_retriever with search_type="similarity" is the default. 
-                        # We just want ALL chunks.
-                        # Using raw collection is easier to get all chunks without query embedding overhead:
                         docs_response = vectorstore._collection.get(where={"source": filename})
                         docs = docs_response.get("documents", [])
                         metas = docs_response.get("metadatas", [])
                         
                         pairs = list(zip(docs, metas))
                         pairs.sort(key=lambda p: (p[1].get("page", 1), p[1].get("chunk_index", 0)))
-                        pairs = _trim_to_budget(pairs, token_budget, relevance_first=False)
-                        
-                        formatted = [
-                            f"--- [Source: {filename} | Page: {m.get('page', 1)} | Section: {m.get('section', 'General')}] ---\n{d}"
-                            for d, m in pairs
-                        ]
-                        return "\n\n".join(formatted)
+                        kept = _trim_to_budget(pairs, token_budget, relevance_first=False)
+                        if len(kept) == len(pairs):
+                            return format_context(kept, filename, source_pages)
 
                     k = min(k, total_chunks)
             except Exception as get_err:
@@ -144,12 +147,7 @@ def retrieve_context(query: str, filename: str = None, k: int = None, mode: str 
         pairs = [(d.page_content, d.metadata) for d in found_docs]
         pairs = _trim_to_budget(pairs, token_budget, relevance_first=True)
 
-        formatted = [
-            f"--- Chunk {i + 1} [Source: {m.get('source', 'Document')} | "
-            f"Page: {m.get('page', 1)} | Section: {m.get('section', 'General')}] ---\n{d}"
-            for i, (d, m) in enumerate(pairs)
-        ]
-        return "\n\n".join(formatted)
+        return format_context(pairs, filename, source_pages)
 
     except Exception as e:
         print(f"[Retriever] Retrieval error: {e}")

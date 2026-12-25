@@ -76,6 +76,7 @@ class StructureAwareChunker:
         """
         Splits text or page_chunks into enriched chunk dicts with section metadata.
         """
+        explicit_pages = bool(page_chunks)
         if not page_chunks:
             if not text:
                 return []
@@ -135,7 +136,7 @@ class StructureAwareChunker:
 
             for line in lines:
                 page_match = self._page_pattern.match(line)
-                if page_match:
+                if page_match and not explicit_pages:
                     current_page = int(page_match.group(1))
                     continue
 

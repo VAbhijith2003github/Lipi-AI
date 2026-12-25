@@ -4,6 +4,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electron', {
+  getDesktopSession: () => ipcRenderer.invoke('desktop-session'),
   readPdfFile: async (filePath) => {
     return ipcRenderer.invoke('read-pdf-file', filePath);
   },

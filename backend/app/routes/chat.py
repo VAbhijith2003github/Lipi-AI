@@ -3,7 +3,9 @@ import asyncio
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from typing import Optional, List
+from typing import Optional, List, Literal
+from app.desktop_security import gemini_key
+from app.routes.upload import upload_path
 from app.agents.tutor import invoke_agent_stream
 from app.rag.ollama_guard import ollama_semaphore
 
@@ -17,8 +19,7 @@ class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
     chat_history: List[List[str]] = Field(default_factory=list)
     filename: Optional[str] = None
-    mode: str = "ollama"  # "ollama" | "gemini"
-    api_key: Optional[str] = None
+    mode: Literal["ollama", "gemini"] = "ollama"
 
 @router.post("/chat")
 async def chat_with_tutor(request: ChatRequest):
@@ -28,6 +29,12 @@ async def chat_with_tutor(request: ChatRequest):
         f"message_len={len(request.message)}, "
         f"history_turns={len(request.chat_history)}"
     )
+
+    if request.filename and not upload_path(request.filename).is_file():
+        raise HTTPException(404, "Document not found.")
+    api_key = gemini_key() if request.mode == "gemini" else None
+    if request.mode == "gemini" and not api_key:
+        raise HTTPException(400, "Configure a Gemini API key before using cloud mode.")
 
     async def event_generator():
         try:
@@ -39,7 +46,7 @@ async def chat_with_tutor(request: ChatRequest):
                     chat_history=request.chat_history,
                     filename=request.filename,
                     mode=request.mode,
-                    api_key=request.api_key,
+                    api_key=api_key,
                 )
 
             # Use a background thread to iterate the sync generator and feed an async queue

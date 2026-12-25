@@ -6,11 +6,17 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css';
+import 'pdfjs-dist/web/pdf_viewer.css';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfjsWorker;
 
 const API_ORIGIN = 'http://127.0.0.1:8000';
 const API_BASE = `${API_ORIGIN}/api`;
+
+async function desktopFetch(url, options = {}) {
+  const token = await window.electron.getDesktopSession();
+  return fetch(url, { ...options, headers: { ...options.headers, 'X-Lipi-Session': token } });
+}
 
 import { getTruncatedTitle } from './utils/helpers.js';
 import { getFriendlyErrorMessage } from './utils/errorHandling.js';
@@ -21,7 +27,8 @@ import lipiLogo from './icon.png';
 
 function App() {
   const [isAppLoading, setIsAppLoading] = useState(true);
-  const [geminiApiKey, setGeminiApiKey] = useState(() => localStorage.getItem('gemini-api-key') || '');
+  const [hasGeminiKey, setHasGeminiKey] = useState(false);
+  const geminiKeyInput = useRef(null);
   const [pdfFile, setPdfFile] = useState(null);
   const [pdfDoc, setPdfDoc] = useState(null);
   const [numPages, setNumPages] = useState(0);
@@ -40,18 +47,10 @@ function App() {
     } catch { return []; }
   });
 
-  // Retained only to keep older persisted UI state harmless; sharing is disabled.
-  const [sharingFile, setSharingFile] = useState(null);
-
-  // File currently being shared (triggers share modal)
-
   // Theme state: default light mode as requested in screenshot, toggleable
   const [theme, setTheme] = useState(() => localStorage.getItem('app-theme') || 'light');
 
-  const [messages, setMessages] = useState([]);
   const [inputValue, setInputValue] = useState('');
-  const [isLoading, setIsLoading] = useState(false);
-  const [isIngested, setIsIngested] = useState(false);
   const [toast, setToast] = useState(null);
 
   // Search by Keyword States
@@ -67,6 +66,7 @@ function App() {
   const messagesEndRef = useRef(null);
   const fileInputRef = useRef(null);
   const isProgrammaticScrollRef = useRef(false);
+  const zoomCleanup = useRef(null);
 
   const [copilotWidth, setCopilotWidth] = useState(320);
   const [isPagesSidebarOpen, setIsPagesSidebarOpen] = useState(true);
@@ -111,7 +111,7 @@ function App() {
     const MAX_WARMUP_ATTEMPTS = 40;
     const pollWarmup = async () => {
       try {
-        const res = await fetch(`${API_BASE}/warmup-status`);
+        const res = await desktopFetch(`${API_BASE}/warmup-status`);
         if (res.ok && active) {
           const data = await res.json();
           setWarmupState(data);
@@ -156,10 +156,10 @@ function App() {
 
           // Load settings from persistent backend storage
           try {
-            const settingsRes = await fetch(`${API_BASE}/settings`);
+            const settingsRes = await desktopFetch(`${API_BASE}/settings`);
             if (settingsRes.ok) {
               const settings = await settingsRes.json();
-              console.log('[React] Loaded persistent backend settings:', settings);
+
 
               if (settings.lipi_ai_onboarded !== undefined) {
                 setShowStartupGuide(!settings.lipi_ai_onboarded);
@@ -169,10 +169,12 @@ function App() {
                 setModelMode(settings.model_mode);
                 localStorage.setItem('model-mode', settings.model_mode);
               }
-              if (settings.gemini_api_key !== undefined) {
-                setGeminiApiKey(settings.gemini_api_key);
-                localStorage.setItem('gemini-api-key', settings.gemini_api_key);
+              setHasGeminiKey(settings.has_gemini_key);
+              const legacyKey = localStorage.getItem('gemini-api-key');
+              if (legacyKey && !settings.has_gemini_key) {
+                await saveAppSettings({ gemini_api_key: legacyKey });
               }
+              localStorage.removeItem('gemini-api-key');
               if (settings.extractor_mode) {
                 setExtractorMode(settings.extractor_mode);
                 localStorage.setItem('extractor-mode', settings.extractor_mode);
@@ -184,7 +186,7 @@ function App() {
 
           // Check Ollama availability after backend is ready
           try {
-            const statusRes = await fetch(`${API_BASE}/status`);
+            const statusRes = await desktopFetch(`${API_BASE}/status`);
             if (statusRes.ok) {
               const status = await statusRes.json();
               setOllamaAvailable(status.ollama_available);
@@ -206,51 +208,15 @@ function App() {
                 console.log('[React] App started with local PDF argument:', filePath);
                 const fileInfo = await window.electron.readPdfFile(filePath);
                 if (fileInfo && fileInfo.data) {
-                  const blob = new Blob([fileInfo.data], { type: 'application/pdf' });
-                  const file = new File([blob], fileInfo.filename, { type: 'application/pdf' });
-
-                  const typedarray = new Uint8Array(fileInfo.data);
-                  const loadingTask = pdfjsLib.getDocument({ data: typedarray });
-                  const doc = await loadingTask.promise;
-
-                  const docId = fileInfo.filename;
-                  const newDoc = {
-                    id: docId,
-                    filename: fileInfo.filename,
-                    pdfDoc: doc,
-                    numPages: doc.numPages,
-                    currentPage: 1,
-                    messages: [],
-                    isIngested: false,
-                    isLoading: false,
-                    zoomFactor: 1.0,
-                    searchQuery: '',
-                    searchResults: [],
-                    searchMatchIndex: 0,
-                  };
-
-                  setOpenDocuments([newDoc]);
-                  setActiveDocumentId(docId);
-                  setPdfFile(newDoc.filename);
-                  setPdfDoc(newDoc.pdfDoc);
-                  setNumPages(newDoc.numPages);
-                  setCurrentPage(newDoc.currentPage);
-                  setPageInputValue('1');
-                  setMessages(newDoc.messages);
-                  setIsIngested(newDoc.isIngested);
-                  setIsLoading(newDoc.isLoading);
-                  setZoomFactor(newDoc.zoomFactor);
-                  setSearchQuery(newDoc.searchQuery);
-                  setSearchResults(newDoc.searchResults);
-                  setSearchMatchIndex(newDoc.searchMatchIndex);
-
-                  setCurrentView('reader');
-                  saveRecentFile(fileInfo.filename, fileInfo.size);
-                  triggerIngestion(file, docId);
+                  const file = new File([fileInfo.data], fileInfo.filename, { type: 'application/pdf' });
+                  await openPdf(file, undefined, {
+                    mode: localStorage.getItem('model-mode') || 'ollama',
+                    extractor: localStorage.getItem('extractor-mode') || 'pymupdf'
+                  });
                 }
               }
             } catch (err) {
-              console.error('[React] Error loading startup PDF file:', err);
+              showToast('Could not open the startup PDF.', 'error');
             }
           }
           return;
@@ -292,6 +258,16 @@ function App() {
   const [openDocuments, setOpenDocuments] = useState([]);
   const [activeDocumentId, setActiveDocumentId] = useState(null);
   const isSwitchingTabRef = useRef(false);
+  const chatRequests = useRef(new Map());
+  const activeDoc = openDocuments.find(doc => doc.id === activeDocumentId);
+  const messages = activeDoc?.messages || [];
+  const isLoading = Boolean(activeDoc?.isLoading);
+  const isIngested = Boolean(activeDoc?.isIngested);
+
+  const updateDocument = (id, update) => {
+    setOpenDocuments(documents => documents.map(doc => doc.id === id ? { ...doc, ...update(doc) } : doc));
+  };
+
 
   // Synchronize the openDocuments list with the active document's local states
   useEffect(() => {
@@ -304,9 +280,6 @@ function App() {
           pdfDoc,
           numPages,
           currentPage,
-          messages,
-          isIngested,
-          isLoading,
           zoomFactor,
           searchQuery,
           searchResults,
@@ -321,9 +294,6 @@ function App() {
     pdfDoc,
     numPages,
     currentPage,
-    messages,
-    isIngested,
-    isLoading,
     zoomFactor,
     searchQuery,
     searchResults,
@@ -341,14 +311,15 @@ function App() {
     setNumPages(targetDoc.numPages);
     setCurrentPage(targetDoc.currentPage);
     setPageInputValue(targetDoc.currentPage.toString());
-    setMessages(targetDoc.messages || []);
-    setIsIngested(targetDoc.isIngested || false);
-    setIsLoading(targetDoc.isLoading || false);
+
+
+
     setZoomFactor(targetDoc.zoomFactor || 1.0);
     setSearchQuery(targetDoc.searchQuery || '');
     setSearchResults(targetDoc.searchResults || []);
     setSearchMatchIndex(targetDoc.searchMatchIndex || 0);
     setActiveDocumentId(docId);
+    setInputValue('');
 
     setTimeout(() => {
       isSwitchingTabRef.current = false;
@@ -359,6 +330,7 @@ function App() {
     const index = openDocuments.findIndex(d => d.id === docId);
     if (index === -1) return;
 
+    chatRequests.current.get(docId)?.abort();
     const updatedDocs = openDocuments.filter(d => d.id !== docId);
     setOpenDocuments(updatedDocs);
 
@@ -374,9 +346,9 @@ function App() {
         setNumPages(targetDoc.numPages);
         setCurrentPage(targetDoc.currentPage);
         setPageInputValue(targetDoc.currentPage.toString());
-        setMessages(targetDoc.messages || []);
-        setIsIngested(targetDoc.isIngested || false);
-        setIsLoading(targetDoc.isLoading || false);
+
+
+
         setZoomFactor(targetDoc.zoomFactor || 1.0);
         setSearchQuery(targetDoc.searchQuery || '');
         setSearchResults(targetDoc.searchResults || []);
@@ -392,9 +364,9 @@ function App() {
         setPdfDoc(null);
         setNumPages(0);
         setCurrentPage(1);
-        setMessages([]);
-        setIsIngested(false);
-        setIsLoading(false);
+
+
+
         setCurrentView('home');
       }
     }
@@ -415,13 +387,15 @@ function App() {
       return;
     }
     try {
-      const response = await fetch(`${API_BASE}/clear-data`, {
+      const response = await desktopFetch(`${API_BASE}/clear-data`, {
         method: 'POST',
       });
       if (!response.ok) {
-        throw new Error('Failed to clear data on the server.');
+        const problem = await response.json();
+        throw new Error(problem.detail || 'Failed to clear data on the server.');
       }
 
+      for (const request of chatRequests.current.values()) request.abort();
       // Reset frontend states and navigate to home
       setOpenDocuments([]);
       setActiveDocumentId(null);
@@ -429,9 +403,9 @@ function App() {
       setPdfDoc(null);
       setNumPages(0);
       setCurrentPage(1);
-      setMessages([]);
-      setIsIngested(false);
-      setIsLoading(false);
+
+
+
       setRecentFiles([]);
       setCurrentView('home'); // Fix #21: ensure we leave the reader view after clear
       localStorage.removeItem('lipi-ai-recent');
@@ -557,9 +531,45 @@ function App() {
 
   // Callback when a page scrolls into view during manual user scrolling
   const handlePageVisible = useCallback((pageNum) => {
-    if (isProgrammaticScrollRef.current) return;
+    if (isProgrammaticScrollRef.current || zoomCleanup.current) return;
     setCurrentPage(pageNum);
   }, []);
+
+  const changeZoom = next => {
+    if (next === zoomFactor) return;
+    const viewport = viewportRef.current;
+    const page = document.getElementById(`pdf-page-${currentPage}`);
+    if (!viewport || !page?.offsetHeight) {
+      setZoomFactor(next);
+      return;
+    }
+    zoomCleanup.current?.();
+    const top = viewport.getBoundingClientRect().top;
+    const pageTop = page.getBoundingClientRect().top;
+    const offset = (top - pageTop) / page.offsetHeight;
+    let timer;
+    const restore = () => {
+      const relativeTop = page.getBoundingClientRect().top - viewport.getBoundingClientRect().top;
+      viewport.scrollTop += relativeTop + offset * page.offsetHeight;
+    };
+    const observer = new ResizeObserver(() => {
+      restore();
+      clearTimeout(timer);
+      timer = setTimeout(() => { restore(); zoomCleanup.current?.(); }, 240);
+    });
+    for (const candidate of viewport.children) {
+      observer.observe(candidate);
+      if (candidate === page) break;
+    }
+    zoomCleanup.current = () => {
+      clearTimeout(timer);
+      observer.disconnect();
+      zoomCleanup.current = null;
+    };
+    setZoomFactor(next);
+  };
+
+  useEffect(() => () => zoomCleanup.current?.(), [activeDocumentId, currentView]);
 
   // Scroll main viewport to a specific page on click or page input
   const jumpToPage = (pageNum) => {
@@ -579,7 +589,7 @@ function App() {
 
       viewport.scrollTo({
         top: Math.max(0, targetScrollTop),
-        behavior: 'smooth'
+        behavior: 'auto'
       });
 
       setTimeout(() => {
@@ -674,7 +684,7 @@ function App() {
   // Auto-hide toast notification
   useEffect(() => {
     if (toast) {
-      const timer = setTimeout(() => setToast(null), 3000);
+      const timer = setTimeout(() => setToast(null), toast.type === 'error' ? 7000 : 3000);
       return () => clearTimeout(timer);
     }
   }, [toast]);
@@ -683,19 +693,16 @@ function App() {
     const payload = {
       lipi_ai_onboarded: localStorage.getItem('lipi-ai-onboarded') === 'true',
       model_mode: localStorage.getItem('model-mode') || 'ollama',
-      gemini_api_key: localStorage.getItem('gemini-api-key') || '',
       extractor_mode: localStorage.getItem('extractor-mode') || 'pymupdf',
       ...fields
     };
-    try {
-      await fetch(`${API_BASE}/settings`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-    } catch (err) {
-      console.error('[React] Failed to persist settings to backend:', err);
-    }
+    const response = await desktopFetch(`${API_BASE}/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) throw new Error('Could not save settings.');
+    setHasGeminiKey((await response.json()).has_gemini_key);
   };
 
   const showToast = (message, type = 'info') => {
@@ -711,7 +718,7 @@ function App() {
 
     const generateThumbnails = async () => {
       const thumbs = [];
-      const total = Math.min(pdfDoc.numPages, 100);
+      const total = pdfDoc.numPages;
       for (let i = 1; i <= total; i++) {
         thumbs.push(i);
       }
@@ -721,366 +728,167 @@ function App() {
     generateThumbnails();
   }, [pdfDoc]);
 
-  // Auto-Ingest on PDF load
-  const triggerIngestion = async (fileObj, docId) => {
-    const updateDoc = (fields) => {
-      setOpenDocuments(prev => prev.map(doc => {
-        if (doc.id === docId) {
-          return { ...doc, ...fields };
-        }
-        return doc;
-      }));
-      setActiveDocumentId(currentActiveId => {
-        if (currentActiveId === docId) {
-          if (fields.messages !== undefined) setMessages(fields.messages);
-          if (fields.isIngested !== undefined) setIsIngested(fields.isIngested);
-          if (fields.isLoading !== undefined) setIsLoading(fields.isLoading);
-        }
-        return currentActiveId;
-      });
-    };
-
-    updateDoc({
+  const triggerIngestion = async (file, id, storageId, options = {}) => {
+    const mode = options.mode || modelMode;
+    const extractor = options.extractor || extractorMode;
+    updateDocument(id, () => ({
       isLoading: true,
       isIngested: false,
-      messages: [
-        { 
-          role: 'assistant', 
-          content: `**Ingesting document for AI Copilot...**\n\n*Parsing layout structure and extracting vector embeddings...*`, 
-          isIngesting: true 
-        }
-      ]
-    });
-
-    // Abort controller for 5-minute ingest timeout (fix #11)
-    const ingestAbort = new AbortController();
-    const ingestTimeout = setTimeout(() => ingestAbort.abort(), 300_000);
-
+      messages: [{ role: 'assistant', content: 'Indexing document for AI Copilot…', isIngesting: true }],
+    }));
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 300_000);
     try {
-      const formData = new FormData();
-      formData.append('file', fileObj);
-      formData.append('extractor', extractorMode);
-      formData.append('mode', modelMode);
-      if (geminiApiKey) {
-        formData.append('api_key', geminiApiKey);
-      }
-      const response = await fetch(`${API_BASE}/upload`, {
-        method: 'POST',
-        signal: ingestAbort.signal,
-        body: formData,
+      const form = new FormData();
+      form.append('file', file);
+      form.append('extractor', extractor);
+      form.append('mode', mode);
+      if (storageId) form.append('document_id', storageId);
+      const response = await desktopFetch(`${API_BASE}/upload`, {
+        method: 'POST', signal: controller.signal, body: form,
       });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Ingestion failed');
-      }
-
       const data = await response.json();
-      updateDoc({
+      if (!response.ok) throw new Error(data.detail || 'Ingestion failed.');
+      updateDocument(id, () => ({
+        storageId: data.document_id,
         isLoading: false,
         isIngested: true,
-        messages: [
-          { 
-            role: 'assistant', 
-            content: `**Ingestion Complete!** (${data.chunks_created} vectors ready)\n\nI have analyzed **${getTruncatedTitle(data.filename, 28)}**. Ask me questions or use quick options below to get started!`,
-            isIngesting: false
-          }
-        ]
+        messages: [{
+          role: 'assistant',
+          content: `**Ingestion Complete!** (${data.chunks_created} vectors ready)\n\nAsk a question about this PDF.`,
+        }],
+      }));
+      setRecentFiles(previous => {
+        const updated = [{ documentId: data.document_id, filename: file.name, size: file.size, timestamp: Date.now() },
+          ...previous.filter(entry => (entry.documentId || entry.filename) !== data.document_id)].slice(0, 12);
+        localStorage.setItem('lipi-ai-recent', JSON.stringify(updated));
+        return updated;
       });
-    } catch (err) {
-      updateDoc({
+    } catch (error) {
+      updateDocument(id, () => ({
         isLoading: false,
-        isIngested: false,
-        messages: [
-          { 
-            role: 'assistant', 
-            content: getFriendlyErrorMessage(err, 'ingest'),
-            isIngesting: false,
-            isError: true
-          }
-        ]
-      });
+        messages: [{ role: 'assistant', content: getFriendlyErrorMessage(error, 'ingest'), isError: true }],
+      }));
     } finally {
-      clearTimeout(ingestTimeout);
+      clearTimeout(timeout);
     }
   };
 
-  const handleOpenPdf = () => {
-    fileInputRef.current?.click();
-  };
+  const handleOpenPdf = () => fileInputRef.current?.click();
 
-  // Save a file entry to localStorage recent list
-  const saveRecentFile = (filename, size) => {
-    setRecentFiles(prev => {
-      const filtered = prev.filter(f => f.filename !== filename);
-      const updated = [{ filename, size, timestamp: Date.now() }, ...filtered].slice(0, 12);
-      localStorage.setItem('lipi-ai-recent', JSON.stringify(updated));
-      return updated;
-    });
-  };
-
-  // Open a recently accessed file from the backend uploads folder
-  const openRecentFile = async (entry) => {
-    try {
-      const docId = entry.filename;
-      const existing = openDocuments.find(d => d.id === docId);
-      if (existing) {
-        switchToDocument(docId);
-        setCurrentView('reader');
-        return;
-      }
-
-      const res = await fetch(`${API_BASE}/pdf/${encodeURIComponent(entry.filename)}`);
-      if (!res.ok) throw new Error('File not found on server');
-      const blob = await res.blob();
-      const file = new File([blob], entry.filename, { type: 'application/pdf' });
-
-      const arrayBuffer = await blob.arrayBuffer();
-      const typedarray = new Uint8Array(arrayBuffer);
-      const loadingTask = pdfjsLib.getDocument({ data: typedarray });
-      const doc = await loadingTask.promise;
-
-      const newDoc = {
-        id: docId,
-        filename: entry.filename,
-        pdfDoc: doc,
-        numPages: doc.numPages,
-        currentPage: 1,
-        messages: [],
-        isIngested: false,
-        isLoading: false,
-        zoomFactor: 1.0,
-        searchQuery: '',
-        searchResults: [],
-        searchMatchIndex: 0,
-      };
-
-      setOpenDocuments(prev => [...prev, newDoc]);
-      setActiveDocumentId(docId);
-
-      setPdfFile(newDoc.filename);
-      setPdfDoc(newDoc.pdfDoc);
-      setNumPages(newDoc.numPages);
-      setCurrentPage(newDoc.currentPage);
-      setPageInputValue('1');
-      setMessages(newDoc.messages);
-      setIsIngested(newDoc.isIngested);
-      setIsLoading(newDoc.isLoading);
-      setZoomFactor(newDoc.zoomFactor);
-      setSearchQuery(newDoc.searchQuery);
-      setSearchResults(newDoc.searchResults);
-      setSearchMatchIndex(newDoc.searchMatchIndex);
-
-      setCurrentView('reader');
-      triggerIngestion(file, docId);
-    } catch (err) {
-      showToast(`Could not open file: ${err.message}`, 'error');
-    }
-  };
-
-  const handleFileChange = async (e) => {
-    const file = e.target.files[0];
+  const openPdf = async (file, storageId, options) => {
     if (!file) return;
-
     try {
-      const fileReader = new FileReader();
-      fileReader.onload = async function () {
-        const typedarray = new Uint8Array(this.result);
-        const loadingTask = pdfjsLib.getDocument({ data: typedarray });
-        const doc = await loadingTask.promise;
-
-        const docId = file.name;
-        const existing = openDocuments.find(d => d.id === docId);
-        if (existing) {
-          switchToDocument(docId);
-          setCurrentView('reader');
-          return;
-        }
-
-        const newDoc = {
-          id: docId,
-          filename: file.name,
-          pdfDoc: doc,
-          numPages: doc.numPages,
-          currentPage: 1,
-          messages: [],
-          isIngested: false,
-          isLoading: false,
-          zoomFactor: 1.0,
-          searchQuery: '',
-          searchResults: [],
-          searchMatchIndex: 0,
-        };
-
-        setOpenDocuments(prev => [...prev, newDoc]);
-        setActiveDocumentId(docId);
-
-        setPdfFile(newDoc.filename);
-        setPdfDoc(newDoc.pdfDoc);
-        setNumPages(newDoc.numPages);
-        setCurrentPage(newDoc.currentPage);
-        setPageInputValue('1');
-        setMessages(newDoc.messages);
-        setIsIngested(newDoc.isIngested);
-        setIsLoading(newDoc.isLoading);
-        setZoomFactor(newDoc.zoomFactor);
-        setSearchQuery(newDoc.searchQuery);
-        setSearchResults(newDoc.searchResults);
-        setSearchMatchIndex(newDoc.searchMatchIndex);
-
-        setCurrentView('reader');
-        saveRecentFile(file.name, file.size);
-        triggerIngestion(file, docId);
-      };
-      fileReader.readAsArrayBuffer(file);
-    } catch (err) {
-      console.error("Error loading PDF:", err);
+      if (!/\.pdf$/i.test(file.name)) throw new Error('Choose a PDF document.');
+      const document = await pdfjsLib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+      const id = storageId || crypto.randomUUID();
+      setOpenDocuments(previous => [...previous, {
+        id, storageId, filename: file.name, pdfFile: file.name, pdfDoc: document,
+        numPages: document.numPages, currentPage: 1, messages: [], isLoading: false,
+        isIngested: false, zoomFactor: 1, searchQuery: '', searchResults: [], searchMatchIndex: 0,
+      }]);
+      setActiveDocumentId(id);
+      setPdfFile(file.name);
+      setPdfDoc(document);
+      setNumPages(document.numPages);
+      setCurrentPage(1);
+      setPageInputValue('1');
+      setZoomFactor(1);
+      setSearchQuery('');
+      setSearchResults([]);
+      setSearchMatchIndex(0);
+      setInputValue('');
+      setCurrentView('reader');
+      triggerIngestion(file, id, storageId, options);
+    } catch (error) {
+      showToast(`Could not open PDF. ${error.message}`, 'error');
     }
+  };
+
+  const openRecentFile = async entry => {
+    const storageId = entry.documentId || entry.filename;
+    const existing = openDocuments.find(doc => doc.storageId === storageId);
+    if (existing) {
+      switchToDocument(existing.id);
+      setCurrentView('reader');
+      return;
+    }
+    try {
+      const response = await desktopFetch(`${API_BASE}/pdf/${encodeURIComponent(storageId)}`);
+      if (!response.ok) throw new Error('The stored PDF is unavailable.');
+      await openPdf(new File([await response.blob()], entry.filename, { type: 'application/pdf' }), storageId);
+    } catch (error) {
+      showToast(error.message, 'error');
+    }
+  };
+
+  const handleFileChange = event => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    openPdf(file);
   };
 
   const handleSendMessage = async (customMessage = null) => {
-    const messageText = customMessage || inputValue.trim();
-    if (!messageText || isLoading) return;
-
-    setMessages(prev => {
-      // If the last message was a user message with the same content, don't duplicate it
-      if (prev.length > 0 && prev[prev.length - 1].role === 'user' && prev[prev.length - 1].content === messageText) {
-        return prev;
-      }
-      return [...prev, { role: 'user', content: messageText }];
-    });
-
+    const doc = activeDoc;
+    const question = customMessage || inputValue.trim();
+    if (!question || !doc?.isIngested || doc.isLoading || chatRequests.current.has(doc.id)) return;
+    const controller = new AbortController();
+    chatRequests.current.set(doc.id, controller);
+    const timeout = setTimeout(() => controller.abort(), 90_000);
+    const replyId = crypto.randomUUID();
+    const updateReply = fields => updateDocument(doc.id, current => ({
+      messages: current.messages.map(message => message.id === replyId ? { ...message, ...fields } : message),
+    }));
     if (!customMessage) setInputValue('');
-    setIsLoading(true);
-
-    // Abort controller for 90-second chat timeout
-    const chatAbort = new AbortController();
-    const chatTimeout = setTimeout(() => chatAbort.abort(), 90_000);
-
+    updateDocument(doc.id, current => ({
+      isLoading: true,
+      messages: [
+        ...current.messages.filter(message => !message.isError),
+        { role: 'user', content: question },
+        { role: 'assistant', content: '', isStreaming: true, id: replyId },
+      ],
+    }));
     try {
-      // Filter out error/ingestion messages and cap history to last 12 messages
-      const validHistory = messages
-        .filter(m => !m.isIngesting && !m.isError)
-        .map(m => [m.role, m.content])
-        .slice(-12);
-
-      const response = await fetch(`${API_BASE}/chat`, {
+      const history = doc.messages.filter(message => !message.isIngesting && !message.isError)
+        .slice(-12).map(message => [message.role, message.content]);
+      const response = await desktopFetch(`${API_BASE}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: chatAbort.signal,
-        body: JSON.stringify({
-          message: messageText,
-          chat_history: validHistory,
-          filename: pdfFile,
-          mode: modelMode,
-          api_key: geminiApiKey || null,
-        }),
+        signal: controller.signal,
+        body: JSON.stringify({ message: question, chat_history: history, filename: doc.storageId, mode: modelMode }),
       });
-
-      if (!response.ok) {
-        let errorDetail = 'Chat request failed';
-        try {
-          const errorJson = await response.json();
-          errorDetail = errorJson.detail || errorDetail;
-        } catch (_) {}
-        throw new Error(errorDetail);
-      }
-
-      // Add initial placeholder assistant message for streaming
-      setMessages(prev => {
-        const clean = prev.filter(m => !m.isError);
-        return [...clean, { role: 'assistant', content: '', isStreaming: true }];
-      });
-
-      // Stream tokens iteratively via SSE reader
+      if (!response.ok) throw new Error((await response.json()).detail || 'Chat request failed.');
       const reader = response.body.getReader();
-      const decoder = new TextDecoder('utf-8');
+      const decoder = new TextDecoder();
       let buffer = '';
-      let accumulatedText = '';
-
-      while (true) {
+      let answer = '';
+      let completed = false;
+      while (!completed) {
         const { value, done } = await reader.read();
         if (done) break;
-
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
-        buffer = lines.pop(); // keep last partial line
-
+        buffer = lines.pop();
         for (const line of lines) {
-          const trimmed = line.trim();
-          if (trimmed.startsWith('data: ')) {
-            const jsonStr = trimmed.slice(6);
-            try {
-              const parsed = JSON.parse(jsonStr);
-              if (parsed.error) {
-                throw new Error(parsed.error);
-              }
-              if (parsed.chunk) {
-                accumulatedText += parsed.chunk;
-                setMessages(prev => {
-                  const updated = [...prev];
-                  const lastIdx = updated.length - 1;
-                  if (lastIdx >= 0 && updated[lastIdx].role === 'assistant') {
-                    updated[lastIdx] = {
-                      ...updated[lastIdx],
-                      content: accumulatedText,
-                      isStreaming: true,
-                    };
-                  }
-                  return updated;
-                });
-              }
-              if (parsed.done) {
-                setMessages(prev => {
-                  const updated = [...prev];
-                  const lastIdx = updated.length - 1;
-                  if (lastIdx >= 0 && updated[lastIdx].role === 'assistant') {
-                    updated[lastIdx] = {
-                      ...updated[lastIdx],
-                      isStreaming: false,
-                    };
-                  }
-                  return updated;
-                });
-              }
-            } catch (e) {
-              if (e.message && !e.message.includes('JSON')) throw e;
-            }
+          if (!line.startsWith('data: ')) continue;
+          const packet = JSON.parse(line.slice(6));
+          if (packet.error) throw new Error(packet.error);
+          if (packet.chunk) {
+            answer += packet.chunk;
+            updateReply({ content: answer });
           }
+          if (packet.done) completed = true;
         }
       }
-
-      // Ensure streaming flag is cleared on completion
-      setMessages(prev => {
-        const updated = [...prev];
-        const lastIdx = updated.length - 1;
-        if (lastIdx >= 0 && updated[lastIdx].role === 'assistant') {
-          updated[lastIdx] = {
-            ...updated[lastIdx],
-            isStreaming: false,
-          };
-        }
-        return updated;
-      });
-    } catch (err) {
-      console.error("Chat error:", err);
-
-      const errorMessage = {
-        role: 'assistant',
-        content: getFriendlyErrorMessage(err, 'chat'),
-        isError: true,
-        rawError: err.message,
-        retryMessage: messageText,
-      };
-
-      setMessages(prev => {
-        // Clean out empty streaming placeholder if failed before emitting content
-        const clean = prev.filter(m => !m.isError && !(m.role === 'assistant' && m.isStreaming && !m.content));
-        return [...clean, errorMessage];
-      });
+      if (!completed) throw new Error('The reply ended before it completed.');
+      updateReply({ isStreaming: false, verifiedCitations: modelMode === 'ollama' });
+    } catch (error) {
+      updateReply({ content: getFriendlyErrorMessage(error, 'chat'), isStreaming: false, isError: true,
+        rawError: error.message, retryMessage: question });
     } finally {
-      clearTimeout(chatTimeout);
-      setIsLoading(false);
+      clearTimeout(timeout);
+      chatRequests.current.delete(doc.id);
+      updateDocument(doc.id, () => ({ isLoading: false }));
     }
   };
 
@@ -1241,7 +1049,7 @@ function App() {
                   className="page-input"
                   value={pageInputValue}
                   onChange={handlePageInputChange}
-                  onKeyDown={handlePageInputSubmit}
+                  aria-label="Page number" onKeyDown={handlePageInputSubmit}
                   disabled={!pdfDoc}
                 />
                 <span className="page-total">/ {numPages || 1}</span>
@@ -1262,11 +1070,11 @@ function App() {
         <div className="header-right">
           {currentView === 'reader' && (
             <div className="zoom-controls">
-              <button className="zoom-btn" onClick={() => setZoomFactor(prev => Math.max(0.4, prev - 0.1))} title="Zoom Out">-</button>
-              <span className="zoom-text" onClick={() => setZoomFactor(1.0)} title="Reset to Fit Width" style={{ cursor: 'pointer' }}>
+              <button className="zoom-btn" onClick={() => changeZoom(Math.max(0.4, zoomFactor - 0.1))} title="Zoom Out">-</button>
+              <button className="zoom-text" onClick={() => changeZoom(1)} title="Reset to Fit Width" style={{ cursor: 'pointer' }}>
                 {Math.round(calculatedScale * 100)}%
-              </span>
-              <button className="zoom-btn" onClick={() => setZoomFactor(prev => Math.min(2.5, prev + 0.1))} title="Zoom In">+</button>
+              </button>
+              <button className="zoom-btn" onClick={() => changeZoom(Math.min(2.5, zoomFactor + 0.1))} title="Zoom In">+</button>
             </div>
           )}
 
@@ -1337,19 +1145,17 @@ function App() {
               <div 
                 key={doc.id} 
                 className={`tab-item ${currentView !== 'home' && doc.id === activeDocumentId ? 'active' : ''}`}
-                onClick={() => {
-                  switchToDocument(doc.id);
-                  setCurrentView('reader');
-                }}
               >
-                <span className="tab-title" title={doc.filename}>
+                <button type="button" className="tab-title" title={doc.filename}
+                  aria-pressed={currentView === 'reader' && doc.id === activeDocumentId}
+                  onClick={() => { switchToDocument(doc.id); setCurrentView('reader'); }}>
                   {getTruncatedTitle(doc.filename, 20)}
-                </span>
+                </button>
                 {doc.isLoading && (
                   <span className="tab-loading-spinner" />
                 )}
                 <button 
-                  className="tab-close-btn" 
+                  className="tab-close-btn" aria-label={`Close ${doc.filename}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     closeDocument(doc.id);
@@ -1388,7 +1194,9 @@ function App() {
           {homeTab === 'documents' && (
             <>
               {/* Upload Drop Zone */}
-              <div className="home-upload-zone" onClick={handleOpenPdf}>
+              <button type="button" className="home-upload-zone" onClick={handleOpenPdf}
+                onDragOver={event => event.preventDefault()}
+                onDrop={event => { event.preventDefault(); openPdf(event.dataTransfer.files[0]); }}>
                 <div className="home-upload-icon">
                   <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
@@ -1399,15 +1207,15 @@ function App() {
                 </div>
                 <p className="home-upload-title">Open a PDF Document</p>
                 <p className="home-upload-hint">Click to browse or drag and drop your PDF here</p>
-              </div>
+              </button>
 
               {/* Recent Files Grid */}
               {recentFiles.length > 0 && (
                 <div className="home-recent-section">
                   <h2 className="home-section-title">Recently Accessed</h2>
                   <div className="home-recent-grid">
-                    {recentFiles.map((entry, idx) => (
-                      <div key={idx} className="recent-file-card">
+                    {recentFiles.map(entry => (
+                      <div key={entry.documentId || entry.filename} className="recent-file-card">
                         <div className="recent-file-icon">
                           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
@@ -1429,15 +1237,7 @@ function App() {
                               <line x1="10" y1="14" x2="21" y2="3"></line>
                             </svg>
                           </button>
-                          <button className="recent-share-btn" onClick={() => setSharingFile(entry)} title="Share document">
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                              <circle cx="18" cy="5" r="3"></circle>
-                              <circle cx="6" cy="12" r="3"></circle>
-                              <circle cx="18" cy="19" r="3"></circle>
-                              <line x1="8.59" y1="13.51" x2="15.42" y2="17.49"></line>
-                              <line x1="15.41" y1="6.51" x2="8.59" y2="10.49"></line>
-                            </svg>
-                          </button>
+
                         </div>
                       </div>
                     ))}
@@ -1458,19 +1258,19 @@ function App() {
                   </div>
                   
                   <div className="settings-group">
-                    <label className="settings-label">Gemini API Key</label>
-                    <input 
-                      type="password" 
-                      value={geminiApiKey} 
-                      onChange={(e) => {
-                        setGeminiApiKey(e.target.value);
-                        localStorage.setItem('gemini-api-key', e.target.value);
-                        saveAppSettings({ gemini_api_key: e.target.value });
-                      }} 
-                      placeholder="Enter Google AI Studio API Key..." 
-                      className="settings-input" 
-                    />
-                    <span className="settings-hint">Configured locally (falls back to backend .env if empty)</span>
+                    <label className="settings-label" htmlFor="gemini-key">Gemini API Key</label>
+                    <input id="gemini-key" type="password" ref={geminiKeyInput} autoComplete="off"
+                      placeholder={hasGeminiKey ? 'A key is configured' : 'Enter Google AI Studio API key'}
+                      className="settings-input" />
+                    <button className="action-chip" onClick={async () => {
+                      const input = geminiKeyInput.current;
+                      if (!input.value.trim()) return;
+                      try {
+                        await saveAppSettings({ gemini_api_key: input.value.trim() });
+                        input.value = '';
+                        showToast('Gemini key saved.', 'success');
+                      } catch (error) { showToast(error.message, 'error'); }
+                    }}>Save key</button>
                   </div>
 
                   <div className="settings-group">
@@ -1480,7 +1280,7 @@ function App() {
                       onChange={(e) => {
                         setModelMode(e.target.value);
                         localStorage.setItem('model-mode', e.target.value);
-                        saveAppSettings({ model_mode: e.target.value });
+                        saveAppSettings({ model_mode: e.target.value }).catch(err => showToast(err.message, 'error'));
                       }} 
                       className="settings-select"
                     >
@@ -1501,7 +1301,7 @@ function App() {
                       onChange={(e) => {
                         setExtractorMode(e.target.value);
                         localStorage.setItem('extractor-mode', e.target.value);
-                        saveAppSettings({ extractor_mode: e.target.value });
+                        saveAppSettings({ extractor_mode: e.target.value }).catch(err => showToast(err.message, 'error'));
                       }} 
                       className="settings-select"
                     >
@@ -1601,9 +1401,9 @@ function App() {
                   </div>
                 ) : (
                   thumbnails.map((pageNum) => (
-                    <div
+                    <button
                       key={pageNum}
-                      id={`thumb-page-${pageNum}`}
+                      id={`thumb-page-${pageNum}`} type="button" aria-label={`Go to page ${pageNum}`} aria-current={currentPage === pageNum ? "page" : undefined}
                       className={`page-card ${currentPage === pageNum ? 'active' : ''}`}
                       onClick={() => jumpToPage(pageNum)}
                     >
@@ -1612,7 +1412,7 @@ function App() {
                         <div className="page-card-title">{String(pageNum).padStart(2, '0')} Page</div>
                         <div className="page-card-subtitle">Page {pageNum} of {numPages}</div>
                       </div>
-                    </div>
+                    </button>
                   ))
                 )}
               </div>
@@ -1637,7 +1437,7 @@ function App() {
                     if (!ollamaAvailable) return;
                     setModelMode('ollama');
                     localStorage.setItem('model-mode', 'ollama');
-                    saveAppSettings({ model_mode: 'ollama' });
+                    saveAppSettings({ model_mode: 'ollama' }).catch(err => showToast(err.message, 'error'));
                   }}
                   title={!ollamaAvailable ? 'Ollama is not running on this machine. Install Ollama to enable local mode.' : 'Use local Ollama model (offline, private)'}
                   style={!ollamaAvailable ? { cursor: 'not-allowed', opacity: 0.45 } : {}}
@@ -1655,7 +1455,7 @@ function App() {
                   onClick={() => {
                     setModelMode('gemini');
                     localStorage.setItem('model-mode', 'gemini');
-                    saveAppSettings({ model_mode: 'gemini' });
+                    saveAppSettings({ model_mode: 'gemini' }).catch(err => showToast(err.message, 'error'));
                   }}
                   title="Use Google Gemini API (cloud, more accurate)"
                 >
@@ -1682,7 +1482,7 @@ function App() {
           {pdfDoc ? (
             thumbnails.map((pageNum) => (
               <PdfPageRender
-                key={pageNum}
+                key={`${activeDocumentId}-${pageNum}`}
                 pdfDoc={pdfDoc}
                 pageNum={pageNum}
                 zoomFactor={zoomFactor}
@@ -1709,7 +1509,14 @@ function App() {
         {/* PANEL 3: AI Copilot Panel (Right) */}
         {isCopilotOpen && (
           <>
-            <div className="resize-handle" onMouseDown={startResizing} />
+            <div className="resize-handle" onMouseDown={startResizing} role="separator"
+              tabIndex={0} aria-label="Resize AI Copilot" aria-orientation="vertical"
+              aria-valuenow={copilotWidth} aria-valuemin={240} aria-valuemax={600}
+              onKeyDown={event => {
+                if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+                event.preventDefault();
+                setCopilotWidth(width => Math.max(240, Math.min(600, width + (event.key === 'ArrowLeft' ? 20 : -20))));
+              }} />
             <aside className="copilot-panel" style={{ width: `${copilotWidth}px` }}>
               <div className="copilot-header">
                 <span>AI Copilot</span>
@@ -1764,7 +1571,18 @@ function App() {
                       <div className={`message-content ${msg.isIngesting ? 'ingest-flashing-text' : ''}`}>
                         {msg.role === 'assistant' ? (
                           <>
-                            <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>{msg.content}</ReactMarkdown>
+                            <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}
+                              components={msg.verifiedCitations ? {
+                                a: ({ href, children }) => {
+                                  const match = /^#lipi-page-(\d+)$/.exec(href || '');
+                                  const page = Number(match?.[1]);
+                                  return match && page >= 1 && page <= numPages
+                                    ? <button className="page-citation" aria-label={`Go to page ${page}`} onClick={() => jumpToPage(page)}>{children}</button>
+                                    : <a href={href}>{children}</a>;
+                                }
+                              } : undefined}>
+                              {msg.verifiedCitations ? msg.content.replace(/\[Page (\d+)\]/g, '[Page $1](#lipi-page-$1)') : msg.content}
+                            </ReactMarkdown>
                             {msg.isStreaming && <span className="streaming-cursor" />}
                           </>
                         ) : (
@@ -1823,12 +1641,12 @@ function App() {
               <div className="copilot-input-container">
                 {/* Quick action chips */}
                 <div className="quick-actions">
-                  <button className="action-chip" onClick={() => runQuickAction('explain')} disabled={!isIngested || isWarmingUp || (modelMode === 'gemini' && !geminiApiKey)}>Explain</button>
-                  <button className="action-chip" onClick={() => runQuickAction('summarize')} disabled={!isIngested || isWarmingUp || (modelMode === 'gemini' && !geminiApiKey)}>Summarize</button>
-                  <button className="action-chip" onClick={() => runQuickAction('analyze')} disabled={!isIngested || isWarmingUp || (modelMode === 'gemini' && !geminiApiKey)}>Analyze</button>
-                  <button className="action-chip" onClick={() => runQuickAction('find')} disabled={!isIngested || isWarmingUp || (modelMode === 'gemini' && !geminiApiKey)}>Find Key Terms</button>
+                  <button className="action-chip" onClick={() => runQuickAction('explain')} disabled={!isIngested || isWarmingUp || (modelMode === 'gemini' && !hasGeminiKey)}>Explain</button>
+                  <button className="action-chip" onClick={() => runQuickAction('summarize')} disabled={!isIngested || isWarmingUp || (modelMode === 'gemini' && !hasGeminiKey)}>Summarize</button>
+                  <button className="action-chip" onClick={() => runQuickAction('analyze')} disabled={!isIngested || isWarmingUp || (modelMode === 'gemini' && !hasGeminiKey)}>Analyze</button>
+                  <button className="action-chip" onClick={() => runQuickAction('find')} disabled={!isIngested || isWarmingUp || (modelMode === 'gemini' && !hasGeminiKey)}>Find Key Terms</button>
                 </div>
-                {modelMode === 'gemini' && !geminiApiKey && (
+                {modelMode === 'gemini' && !hasGeminiKey && (
                   <div className="gemini-key-warning">
                     <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
                     <span>
@@ -1843,10 +1661,10 @@ function App() {
                   </div>
                 )}
                 <div className="chat-input-box">
-                  <textarea
+                  <textarea aria-label="Ask AI Copilot"
                     ref={textareaRef}
                     placeholder={
-                      modelMode === 'gemini' && !geminiApiKey
+                      modelMode === 'gemini' && !hasGeminiKey
                         ? 'Configure your Gemini API key in Settings to start chatting.'
                         : isWarmingUp
                         ? 'Warming up AI engine (PDF is ready to read)...'
@@ -1860,13 +1678,13 @@ function App() {
                         handleSendMessage();
                       }
                     }}
-                    disabled={!isIngested || isLoading || isWarmingUp || (modelMode === 'gemini' && !geminiApiKey)}
+                    disabled={!isIngested || isLoading || isWarmingUp || (modelMode === 'gemini' && !hasGeminiKey)}
                     rows={1}
                   />
                   <button 
                     className="send-icon-btn" 
                     onClick={() => handleSendMessage()}
-                    disabled={!isIngested || !inputValue.trim() || isLoading || isWarmingUp || (modelMode === 'gemini' && !geminiApiKey)}
+                    disabled={!isIngested || !inputValue.trim() || isLoading || isWarmingUp || (modelMode === 'gemini' && !hasGeminiKey)}
                   >
                     ➔
                   </button>
@@ -1879,69 +1697,9 @@ function App() {
       )}
 
       {/* ---- SHARE MODAL ---- */}
-      {false && sharingFile && (
-        <div className="share-overlay" onClick={() => setSharingFile(null)}>
-          <div className="share-modal" onClick={e => e.stopPropagation()}>
-            <div className="share-modal-header">
-              <span className="share-modal-title">Share Document</span>
-              <button className="share-modal-close" onClick={() => setSharingFile(null)}>✕</button>
-            </div>
-            <div className="share-modal-filename">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{flexShrink:0}}>
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                <polyline points="14 2 14 8 20 8"></polyline>
-              </svg>
-              <span title={sharingFile.filename}>{sharingFile.filename}</span>
-            </div>
-            <p className="share-modal-hint">Choose how you'd like to share this document:</p>
-            <div className="share-options">
-              {/* Email */}
-              <button
-                className="share-option-btn share-email"
-                onClick={() => {
-                  const subject = encodeURIComponent(`Check out this document: ${sharingFile.filename}`);
-                  const body = encodeURIComponent(`Hi,\n\nI wanted to share this document with you: "${sharingFile.filename}".\n\nYou can download it here: ${API_BASE}/pdf/${encodeURIComponent(sharingFile.filename)}\n\nShared via Lipi AI`);
-                  window.open(`mailto:?subject=${subject}&body=${body}`);
-                }}
-              >
-                <div className="share-option-icon">
-                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
-                    <polyline points="22,6 12,13 2,6"></polyline>
-                  </svg>
-                </div>
-                <div className="share-option-text">
-                  <span className="share-option-label">Email</span>
-                  <span className="share-option-desc">Open your default mail client</span>
-                </div>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{marginLeft:'auto',flexShrink:0,opacity:0.5}}>
-                  <polyline points="9 18 15 12 9 6"></polyline>
-                </svg>
-              </button>
-
-              {/* WhatsApp */}
-              <button
-                className="share-option-btn share-whatsapp"
-                onClick={() => {
-                  const text = encodeURIComponent(`📄 *${sharingFile.filename}*\n\nI'm sharing this document with you via Lipi AI.\n🔗 Download: ${API_BASE}/pdf/${encodeURIComponent(sharingFile.filename)}`);
-                  window.open(`https://api.whatsapp.com/send?text=${text}`, '_blank');
-                }}
-              >
-                <div className="share-option-icon share-option-icon--wa">
-                  <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"/>
-                  </svg>
-                </div>
-                <div className="share-option-text">
-                  <span className="share-option-label">WhatsApp</span>
-                  <span className="share-option-desc">Send via WhatsApp Web</span>
-                </div>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{marginLeft:'auto',flexShrink:0,opacity:0.5}}>
-                  <polyline points="9 18 15 12 9 6"></polyline>
-                </svg>
-              </button>
-            </div>
-        </div>
+      {toast && (
+        <div className={`app-toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
+          {toast.message}
         </div>
       )}
 
@@ -1951,23 +1709,19 @@ function App() {
           ollamaAvailable={ollamaAvailable}
           ollamaModelsPresent={ollamaModelsPresent}
           initialMode={modelMode}
-          initialApiKey={geminiApiKey}
-          onFinish={({ mode, apiKey }) => {
+          onFinish={async ({ mode, apiKey }) => {
             if (mode) {
               setModelMode(mode);
               localStorage.setItem('model-mode', mode);
             }
-            if (apiKey !== undefined) {
-              setGeminiApiKey(apiKey);
-              localStorage.setItem('gemini-api-key', apiKey);
-            }
             localStorage.setItem('lipi-ai-onboarded', 'true');
-            setShowStartupGuide(false);
-            saveAppSettings({
-              lipi_ai_onboarded: true,
-              model_mode: mode || 'ollama',
-              gemini_api_key: apiKey || ''
-            });
+            try {
+              await saveAppSettings({
+                lipi_ai_onboarded: true, model_mode: mode || 'ollama',
+                ...(apiKey?.trim() ? { gemini_api_key: apiKey.trim() } : {})
+              });
+              setShowStartupGuide(false);
+            } catch (error) { showToast(error.message, 'error'); }
           }}
         />
       )}

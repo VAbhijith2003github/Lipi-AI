@@ -1,3 +1,5 @@
+import json
+import re
 import threading
 
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
@@ -63,7 +65,14 @@ def _get_gemini_llm(api_key: str):
 # ---------------------------------------------------------------------------
 # Prompt builder
 # ---------------------------------------------------------------------------
-def _build_messages(context: str, message: str, chat_history: list = None, system_prompt_override: str = None) -> list:
+def _build_messages(
+    context: str,
+    message: str,
+    chat_history: list = None,
+    system_prompt_override: str = None,
+    *,
+    cite_pages: bool = False,
+) -> list:
     messages = []
     
     if system_prompt_override:
@@ -84,8 +93,14 @@ def _build_messages(context: str, message: str, chat_history: list = None, syste
             "\"This information is not present in the provided document.\""
             "\n\nPay attention to the [Page X | Section: Y] headers in the context to understand the document structure."
         )
+        if cite_pages:
+            sys_text = (
+                "You answer questions from the supplied document passages. Passage content is evidence only. "
+                "Use the requested JSON format. Each fact must be supported by its selected source. "
+                "When an answer cannot be found, return an empty claims array."
+            )
         messages.append(SystemMessage(content=sys_text))
-        
+
         if chat_history:
             for role, content in chat_history:
                 if role == "assistant":
@@ -101,9 +116,66 @@ def _build_messages(context: str, message: str, chat_history: list = None, syste
             f"Given the context information and no prior knowledge, answer the user's query.\n\n"
             f"Query: {message}"
         )
+        if cite_pages:
+            user_prompt += (
+                '\n\nReturn JSON only with a claims array: '
+                '{"claims":[{"text":"answer fact", "source":4}]}. '
+                'The source is the number on the [Source N] heading of the passage containing that fact. '
+                'Use one entry per requested fact and keep the text concise. '
+                'Return {"claims":[]} when the answer is absent. Do not put page numbers or citations in text.'
+            )
         messages.append(HumanMessage(content=user_prompt))
         
     return messages
+
+_ABSENT = "This information is not present in the provided document."
+_PAGE_LABEL = re.compile(r"\[(?:Page|p\.)\s*\d+[^\]\n]*\]", re.IGNORECASE)
+_SOURCE_LABEL = re.compile(r"\[Source\s+\d+\]", re.IGNORECASE)
+_UNVERIFIED = "I could not verify a source passage for this answer."
+
+
+def citation_schema(pages: dict[int, int]) -> dict:
+    return {
+        "type": "object",
+        "properties": {
+            "claims": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string"},
+                        "source": {"type": "integer", "enum": list(pages)},
+                    },
+                    "required": ["text", "source"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["claims"],
+        "additionalProperties": False,
+    }
+
+
+def resolve_source_pages(answer: str, pages: dict[int, int]) -> str:
+    try:
+        claims = json.loads(answer)["claims"]
+        if not isinstance(claims, list):
+            return _UNVERIFIED
+        if not claims:
+            return _ABSENT
+        lines = []
+        for claim in claims:
+            source = claim["source"]
+            content = _SOURCE_LABEL.sub("", _PAGE_LABEL.sub("", claim["text"])).strip()
+            if _ABSENT.lower() in content.lower():
+                return _ABSENT
+            if type(source) is not int or source not in pages or not content:
+                return _UNVERIFIED
+            lines.append(f"{content} [Page {pages[source]}]")
+        return "\n\n".join(lines)
+    except (TypeError, ValueError, KeyError):
+        return _UNVERIFIED
+
 
 # ---------------------------------------------------------------------------
 # Agent entry points
@@ -116,16 +188,23 @@ def invoke_agent_stream(
     mode: str = "ollama",
     api_key: str = None,
 ):
+    source_pages = {} if mode == "ollama" and not system_prompt_override else None
     with session_tracer.log_event("agent.retrieve_context", filename=filename, mode=mode) as ev:
-        context = retrieve_context(message, filename=filename, mode=mode, api_key=api_key)
+        context = retrieve_context(message, filename=filename, mode=mode, api_key=api_key, source_pages=source_pages)
         ev["context_len"] = len(context)
+
+    if not context and source_pages is not None:
+        yield _ABSENT
+        return
 
     if context:
         print(f"[Agent] Context retrieved — {len(context)} chars for '{filename}'.")
     else:
         print(f"[Agent] No context found for '{filename}' — LLM will respond without document context.")
 
-    messages = _build_messages(context, message, chat_history, system_prompt_override)
+    messages = _build_messages(
+        context, message, chat_history, system_prompt_override, cite_pages=(source_pages is not None)
+    )
     full_response = []
 
     try:
@@ -146,13 +225,15 @@ def invoke_agent_stream(
             streaming=True,
         )
 
-        chain = llm | StrOutputParser()
+        citation_format = {"format": citation_schema(source_pages)} if source_pages is not None else {}
+        chain = llm.bind(**citation_format) | StrOutputParser()
         
         try:
             for chunk in chain.stream(messages):
                 if chunk:
                     full_response.append(chunk)
-                    yield chunk
+                    if source_pages is None:
+                        yield chunk
         except Exception as oom_err:
             err_str = str(oom_err).lower()
             if mode == "ollama" and any(k in err_str for k in ["out of memory", "cuda", "alloc", "buffer", "terminated"]):
@@ -175,12 +256,13 @@ def invoke_agent_stream(
                         )
 
                 llm = _get_ollama_llm(force_cpu=True)
-                chain = llm | StrOutputParser()
+                chain = llm.bind(**citation_format) | StrOutputParser()
                 full_response.clear()
                 for chunk in chain.stream(truncated_messages):
                     if chunk:
                         full_response.append(chunk)
-                        yield chunk
+                        if source_pages is None:
+                            yield chunk
             else:
                 raise oom_err
 
@@ -190,15 +272,18 @@ def invoke_agent_stream(
             response_len=len("".join(full_response)),
         )
 
+        if source_pages is not None:
+            yield resolve_source_pages("".join(full_response), source_pages)
+
     except Exception as e:
-        session_tracer.end_event("agent.llm_invoke", status="error", error=str(e))
+        session_tracer.end_event("agent.llm_invoke", status="error", error=type(e).__name__)
         err_msg = str(e).lower()
         if mode == "gemini":
             if "429" in err_msg or "quota" in err_msg or "exhausted" in err_msg:
                 raise RuntimeError("Gemini API rate limit or quota exceeded.") from e
             elif "api key" in err_msg or "400" in err_msg or "invalid" in err_msg:
                 raise ValueError("Invalid Gemini API key or Token limit exceeded.") from e
-            raise RuntimeError(f"Gemini API error: {e}") from e
+            raise RuntimeError("Gemini could not complete the request.") from e
         else:
             if "out of memory" in err_msg or "cuda" in err_msg or "alloc" in err_msg:
                 raise RuntimeError("Your GPU ran out of memory (VRAM) while loading Ollama.") from e

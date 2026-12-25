@@ -84,3 +84,6 @@ backend/traces/
 
 # Built installer artifacts
 dist_installer/
+backend/.desktop-session
+backend/.desktop-session.tmp
+backend/settings.tmp

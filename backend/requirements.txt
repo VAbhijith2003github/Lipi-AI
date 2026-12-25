@@ -14,3 +14,4 @@ pymupdf4llm
 tiktoken
 docling
 google-genai
+pywin32; sys_platform == "win32"
