@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     max_upload_size_mb: int = 20
     user_storage_limit_mb: int = 20
     user_ai_call_limit: int = 20
+    ingestion_poll_seconds: int = 3
 
     @property
     def user_storage_limit_bytes(self) -> int:

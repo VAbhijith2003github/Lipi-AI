@@ -7,6 +7,8 @@ export const HomePage = ({
   onFileSelected, 
   onOpenDoc, 
   onDeleteDoc,
+  onRenameDoc,
+  onBulkDelete,
   docLoadError,
   onDismissError,
 }) => {
@@ -24,6 +26,8 @@ export const HomePage = ({
         documents={recentDocs}
         onOpenDoc={onOpenDoc}
         onDeleteDoc={onDeleteDoc}
+        onRenameDoc={onRenameDoc}
+        onBulkDelete={onBulkDelete}
       />
     </>
   );

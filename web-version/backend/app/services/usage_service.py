@@ -43,10 +43,9 @@ def reserve_storage(db: Session, user_id: str, storage_bytes: int) -> bool:
     return result.rowcount == 1
 
 
-def release_storage(db: Session, user_id: str, storage_bytes: int):
+def release_storage(db: Session, user_id: str, storage_bytes: int, *, commit: bool = True):
     if storage_bytes <= 0:
         return
-    get_or_create_usage(db, user_id)
     db.execute(
         update(UserUsageModel)
         .where(UserUsageModel.user_id == user_id)
@@ -57,7 +56,8 @@ def release_storage(db: Session, user_id: str, storage_bytes: int):
             )
         )
     )
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def reserve_ai_call(db: Session, user_id: str) -> bool:

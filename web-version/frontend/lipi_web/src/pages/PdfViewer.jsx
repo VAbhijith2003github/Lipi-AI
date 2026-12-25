@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { createAnnotation, createChatSession, deleteAnnotation, exportAnnotations, fetchAnnotations, fetchChatSessions, fetchDocumentFile, fetchDocumentVersions, fetchSessionMessages, querySession, updateAnnotation } from '../api';
+import { createAnnotation, createChatSession, deleteAnnotation, exportAnnotations, fetchAnnotations, fetchChatSessions, fetchDocumentFile, fetchDocumentVersions, fetchSessionMessages, streamSessionQuery, updateAnnotation } from '../api';
 import { Document, Page, pdfjs } from 'react-pdf';
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
@@ -43,6 +43,7 @@ const toFrontendMsg = (m) => ({
   id: m.id,
   role: m.role === 'model' ? 'assistant' : m.role,
   text: m.content,
+  sources: m.sources || [],
   time: new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
 });
 
@@ -282,6 +283,10 @@ export const PdfViewer = ({
   const [pdfLoadError, setPdfLoadError] = useState(null);
   const [versions, setVersions] = useState([]);
   const [activeVersionId, setActiveVersionId] = useState('');
+  const chatRequest = useRef(null);
+  const zoomAnchor = useRef(null);
+  const scope = `${doc.id}:${activeVersionId}`;
+  const [loadedScope, setLoadedScope] = useState(null);
   
   // Interactive tool states & history for Undo
   const [pageInputVal, setPageInputVal] = useState('1');
@@ -430,9 +435,8 @@ export const PdfViewer = ({
       setSessionId(null);
       setChatInput('');
       setChatLoading(true);
-      setHighlights([]);
+      setIsTyping(false);
       closeNoteModal();
-      setActiveVersionId('');
       setNumPages(null);
       setCurrentPage(1);
       setSearchQuery('');
@@ -443,7 +447,7 @@ export const PdfViewer = ({
 
       try {
         // 2. Find the most-recent session for this document.
-        const sessions = await fetchChatSessions(doc.id);
+        const sessions = await fetchChatSessions(doc.id, activeVersionId || null);
         if (cancelled) return;
 
         if (sessions && sessions.length > 0) {
@@ -468,17 +472,22 @@ export const PdfViewer = ({
         // On error, show welcome rather than leaving the chat blank or stale.
         setMessages(makeWelcomeMessages());
       } finally {
-        if (!cancelled) setChatLoading(false);
+        if (!cancelled) {
+          setLoadedScope(scope);
+          setChatLoading(false);
+        }
       }
     };
 
     loadSession();
 
     return () => {
-      cancelled = true; // cleanup: prevent stale response from overwriting new doc state
+      cancelled = true;
+      chatRequest.current?.abort();
+      chatRequest.current = null;
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc.id]);
+  }, [doc.id, activeVersionId]);
 
   useEffect(() => {
     fetchDocumentVersions(doc.id).then(setVersions).catch((error) => console.error('[Lipi] Failed to load versions:', error));
@@ -513,6 +522,36 @@ export const PdfViewer = ({
     }, 800);
   };
 
+  const changeZoom = next => {
+    const container = containerRef.current;
+    const page = document.getElementById(`pdf-page-${currentPage}`);
+    zoomAnchor.current?.();
+    if (container && page?.offsetHeight) {
+      const offset = (container.getBoundingClientRect().top - page.getBoundingClientRect().top) / page.offsetHeight;
+      let settle;
+      const restore = () => {
+        container.scrollTop += page.getBoundingClientRect().top - container.getBoundingClientRect().top + offset * page.offsetHeight;
+      };
+      const observer = new ResizeObserver(() => {
+        restore();
+        clearTimeout(settle);
+        settle = setTimeout(() => zoomAnchor.current?.(), 220);
+      });
+      for (const preceding of container.querySelectorAll('.pdf-page-container')) {
+        observer.observe(preceding);
+        if (preceding === page) break;
+      }
+      zoomAnchor.current = () => {
+        observer.disconnect();
+        clearTimeout(settle);
+        zoomAnchor.current = null;
+      };
+    }
+    setZoom(next);
+  };
+
+  useEffect(() => () => zoomAnchor.current?.(), [scope]);
+
   const handlePageInputChange = (e) => {
     setPageInputVal(e.target.value);
   };
@@ -538,7 +577,7 @@ export const PdfViewer = ({
   };
 
   const handleScroll = () => {
-    if (isScrollingProgrammatically.current || !containerRef.current) return;
+    if (isScrollingProgrammatically.current || zoomAnchor.current || !containerRef.current) return;
     const container = containerRef.current;
     const containerRect = container.getBoundingClientRect();
     const pageElements = container.querySelectorAll('.pdf-page-container');
@@ -862,6 +901,8 @@ export const PdfViewer = ({
     try {
       const version = await exportAnnotations(doc.id);
       setVersions((items) => [version, ...items]);
+      chatRequest.current?.abort();
+      chatRequest.current = null;
       setActiveVersionId(version.id);
       onUsageChanged?.();
       alert('Annotated PDF exported as a new cloud version.');
@@ -901,46 +942,50 @@ export const PdfViewer = ({
 
   const handleSend = async (text) => {
     const query = text || chatInput.trim();
-    if (!query || chatLoading) return; // block sends while session is loading
-    setChatInput('');
+    if (!query || chatLoading || loadedScope !== scope || chatRequest.current || doc.status !== 'ready') return;
 
-    const currentDocId = doc.id; // capture at send-time
-    const userMsg = { id: Date.now(), role: 'user', text: query, time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) };
-    setMessages((prev) => [...prev, userMsg]);
+    const controller = new AbortController();
+    chatRequest.current = controller;
+    const stillCurrent = () => chatRequest.current === controller && !controller.signal.aborted;
+    const replyId = crypto.randomUUID();
+    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    setChatInput('');
+    setMessages(previous => [...previous, { id: crypto.randomUUID(), role: 'user', text: query, time }]);
     setIsTyping(true);
     scrollChatBottom();
 
     try {
-      let currentSessionId = sessionId;
-      if (!currentSessionId) {
-        const sessionData = await createChatSession(currentDocId);
-        currentSessionId = sessionData.id; // backend returns 'id'
-        setSessionId(currentSessionId);
+      let id = sessionId;
+      if (!id) {
+        const session = await createChatSession(doc.id, activeVersionId || null, controller.signal);
+        if (!stillCurrent()) return;
+        id = session.id;
+        setSessionId(id);
       }
-
-      const queryData = await querySession(currentSessionId, query);
-      
-      const aiMsg = { 
-        id: Date.now() + 1, 
-        role: 'assistant', 
-        text: queryData.answer, 
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) 
-      };
-      
-      setMessages((prev) => [...prev, aiMsg]);
-      onUsageChanged?.();
+      setMessages(previous => [...previous, { id: replyId, role: 'assistant', text: '', sources: [], time }]);
+      const updateReply = update => setMessages(previous => previous.map(message =>
+        message.id === replyId ? { ...message, ...update(message) } : message));
+      await streamSessionQuery(id, query, (event, data) => {
+        if (!stillCurrent()) return;
+        if (event === 'token') updateReply(message => ({ text: message.text + data.text }));
+        if (event === 'sources') updateReply(() => ({ sources: data.sources || [] }));
+        if (event === 'error') throw new Error(data.message || 'The response could not be completed.');
+        scrollChatBottom();
+      }, controller.signal);
+      if (stillCurrent()) onUsageChanged?.();
     } catch (error) {
-      console.error('[Lipi] Chat error:', error);
-      const errMsg = { 
-        id: Date.now() + 1, 
-        role: 'error', 
-        text: error.message || 'Unknown error occurred.', 
-        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) 
-      };
-      setMessages((prev) => [...prev, errMsg]);
+      if (stillCurrent()) {
+        setMessages(previous => [
+          ...previous.filter(message => message.id !== replyId),
+          { id: replyId, role: 'error', text: error.message || 'Chat failed.', time },
+        ]);
+      }
     } finally {
-      setIsTyping(false);
-      scrollChatBottom();
+      if (stillCurrent()) {
+        chatRequest.current = null;
+        setIsTyping(false);
+        scrollChatBottom();
+      }
     }
   };
 
@@ -959,7 +1004,11 @@ export const PdfViewer = ({
             <span className="toolbar-filename">{doc.name.length > 40 ? doc.name.slice(0, 38) + '…' : doc.name}</span>
             <span className="toolbar-filemeta">{doc.size}</span>
             {versions.length > 0 && (
-              <select className="document-version-select" value={activeVersionId} onChange={(event) => setActiveVersionId(event.target.value)}>
+              <select className="document-version-select" value={activeVersionId} onChange={(event) => {
+                chatRequest.current?.abort();
+                chatRequest.current = null;
+                setActiveVersionId(event.target.value);
+              }}>
                 <option value="">Original</option>
                 {versions.map((version) => <option key={version.id} value={version.id}>{version.filename}</option>)}
               </select>
@@ -1003,7 +1052,7 @@ export const PdfViewer = ({
           {/* Zoom */}
           <button 
             className="tb-btn" 
-            onClick={() => setZoom(z => Math.max(50, z - 10))} 
+            onClick={() => changeZoom(Math.max(50, zoom - 10))}
             title="Zoom Out"
           >
             <IcZoomOut />
@@ -1011,14 +1060,14 @@ export const PdfViewer = ({
           <span className="zoom-label">{zoom}%</span>
           <button 
             className="tb-btn" 
-            onClick={() => setZoom(z => Math.min(250, z + 10))} 
+            onClick={() => changeZoom(Math.min(250, zoom + 10))}
             title="Zoom In"
           >
             <IcZoomIn />
           </button>
           <button 
             className={`tb-btn ${zoom === 100 ? 'active' : ''}`} 
-            onClick={() => setZoom(z => z === 100 ? 150 : 100)} 
+            onClick={() => changeZoom(zoom === 100 ? 150 : 100)}
             title="Toggle Fit Width (100% / 150%)"
           >
             <IcFitWidth />
@@ -1295,6 +1344,13 @@ export const PdfViewer = ({
               role="separator"
               aria-label="Resize chat panel"
               aria-orientation="vertical"
+              tabIndex={0}
+              aria-valuenow={chatPanelWidth}
+              onKeyDown={event => {
+                if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+                event.preventDefault();
+                setChatPanelWidth(width => Math.max(260, Math.min(560, width + (event.key === 'ArrowLeft' ? 20 : -20))));
+              }}
               onPointerDown={handleChatResizeStart}
             />
             <div className="panel-inner chat-panel-inner">
@@ -1304,7 +1360,7 @@ export const PdfViewer = ({
               </div>
 
               <div className="chat-messages" ref={chatMessagesRef}>
-                {chatLoading ? (
+                {chatLoading || loadedScope !== scope ? (
                   <div className="chat-msg assistant">
                     <div className="ai-avatar"><IcSparkle /></div>
                     <div className="msg-bubble typing-bubble">
@@ -1323,6 +1379,15 @@ export const PdfViewer = ({
                       )}
                       <div className="msg-bubble-wrap">
                         <div className="msg-bubble">{renderMarkdown(msg.text)}</div>
+                        {msg.sources?.length > 0 && (
+                          <div className="chat-citations">
+                            {msg.sources.filter(source => Number.isInteger(source.page) && source.page > 0).map((source, index) => (
+                              <button key={`${msg.id}-source-${index}`} className="chat-citation" aria-label={`Go to source page ${source.page}`} onClick={() => scrollToPage(source.page)}>
+                                p. {source.page || '?'}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                         <div className="msg-meta">
                           <span className="msg-time">{msg.time}</span>
                           {msg.role === 'assistant' && (
@@ -1350,7 +1415,7 @@ export const PdfViewer = ({
               </div>
 
               {/* Suggested prompts — only when loaded and no real conversation yet */}
-              {!chatLoading && messages.length <= 1 && (
+              {!chatLoading && loadedScope === scope && doc.status === 'ready' && messages.length <= 1 && (
                 <div className="suggested-prompts">
                   {SUGGESTED_PROMPTS.map((p) => (
                     <button key={p} className="suggest-chip" onClick={() => handleSend(p)}>{p}</button>
@@ -1362,6 +1427,8 @@ export const PdfViewer = ({
               <div className="chat-input-bar">
                 <textarea
                   className="chat-textarea"
+                  aria-label="Ask about this PDF"
+                  disabled={chatLoading || loadedScope !== scope || doc.status !== 'ready'}
                   placeholder="Ask anything about this document…"
                   value={chatInput}
                   onChange={(e) => setChatInput(e.target.value)}
@@ -1371,7 +1438,7 @@ export const PdfViewer = ({
                 <button
                   className={`chat-send-btn ${chatInput.trim() ? 'enabled' : ''}`}
                   onClick={() => handleSend()}
-                  disabled={!chatInput.trim()}
+                  disabled={!chatInput.trim() || chatLoading || loadedScope !== scope || isTyping || doc.status !== 'ready'}
                   aria-label="Send message"
                 >
                   <IcSend />

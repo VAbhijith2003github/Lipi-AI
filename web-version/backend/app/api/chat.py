@@ -1,9 +1,11 @@
+import json
 import logging
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.core.deps import get_current_user
-from app.models.schemas import UserModel, ChatSessionCreate, ChatSessionResponse, ChatMessageResponse, ChatQueryRequest, QueryResponse, SourceSchema
+from app.models.schemas import UserModel, ChatSessionCreate, ChatSessionResponse, ChatMessageResponse, ChatQueryRequest, QueryResponse
 from app.services import chat_service
 from app.services.document_service import get_document
 from app.services.retrieval_service import retrieve_chunks
@@ -20,21 +22,25 @@ def create_session(
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user)
 ):
-    # Verify doc exists (any user's doc is fine — Qdrant scopes by document_id)
     doc = get_document(db, request.document_id, current_user.id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
     
-    session = chat_service.create_chat_session(db, current_user.id, request.document_id, request.title)
+    if doc.status != "ready":
+        raise HTTPException(409, "This document is unavailable for chat")
+    if request.document_version_id and not any(version.id == request.document_version_id for version in doc.versions):
+        raise HTTPException(404, "Document version not found")
+    session = chat_service.create_chat_session(db, current_user.id, request.document_id, request.title, request.document_version_id)
     return session
 
 @router.get("/sessions", response_model=list[ChatSessionResponse])
 def get_sessions(
     document_id: str | None = None,
+    document_version_id: str | None = None,
     db: Session = Depends(get_db),
     current_user: UserModel = Depends(get_current_user)
 ):
-    sessions = chat_service.get_chat_sessions(db, current_user.id, document_id=document_id)
+    sessions = chat_service.get_chat_sessions(db, current_user.id, document_id=document_id, document_version_id=document_version_id)
     return sessions
 
 @router.get("/sessions/{session_id}", response_model=list[ChatMessageResponse])
@@ -48,51 +54,49 @@ def get_session_history(
         raise HTTPException(status_code=404, detail="Session not found")
     return history
 
-@router.post("/sessions/{session_id}/query", response_model=QueryResponse)
-def query_session(
-    session_id: str,
-    request: ChatQueryRequest,
-    db: Session = Depends(get_db),
-    current_user: UserModel = Depends(get_current_user)
-):
-    # Look up session without user_id restriction (session ownership is via doc ownership)
-    session = chat_service.get_chat_session(db, session_id, current_user.id)
+def prepare_query(db, user, session_id, question):
+    session = chat_service.get_chat_session(db, session_id, user.id)
     if not session:
-        raise HTTPException(status_code=404, detail="Session not found")
-        
-    history = chat_service.get_chat_history(db, session_id, current_user.id) or []
-    
-    logger.info(f"Querying session {session_id} for document {session.document_id}. Question: {request.question}")
-    
-    docs = retrieve_chunks(session.document_id, request.question)
-    logger.info(f"Retrieved {len(docs) if docs else 0} chunks.")
-    
-    if not docs:
-        chat_service.add_message_to_session(db, session_id, "user", request.question)
-        answer = "This information is not mentioned or provided in the document."
-        chat_service.add_message_to_session(db, session_id, "model", answer)
-        return QueryResponse(answer=answer, sources=[])
-        
+        raise HTTPException(404, "Session not found")
+    doc = get_document(db, session.document_id, user.id)
+    if not doc or doc.status != "ready":
+        raise HTTPException(409, "This document is unavailable for chat")
+    history = chat_service.get_chat_history(db, session_id, user.id)
+    chunks = retrieve_chunks(session.document_id, user.id, question, session.document_version_id or "original")
+    if chunks and not reserve_ai_call(db, user.id):
+        raise HTTPException(429, "Monthly AI request quota exceeded")
+    return history, chunks
+
+
+@router.post("/sessions/{session_id}/query", response_model=QueryResponse)
+def query_session(session_id: str, request: ChatQueryRequest, db: Session = Depends(get_db), current_user: UserModel = Depends(get_current_user)):
+    history, chunks = prepare_query(db, current_user, session_id, request.question)
     try:
-        if not reserve_ai_call(db, current_user.id):
-            raise HTTPException(status_code=429, detail="Monthly AI request quota exceeded")
-        answer = generate_answer(docs, request.question, chat_history=history)
-        
-        chat_service.add_message_to_session(db, session_id, "user", request.question)
-        chat_service.add_message_to_session(db, session_id, "model", answer)
-        
-        sources = []
-        for d in docs:
-            sources.append(SourceSchema(
-                document_id=d.metadata.get("document_id", ""),
-                filename=d.metadata.get("filename", ""),
-                page=d.metadata.get("page"),
-                content=d.page_content
-            ))
-            
-        return QueryResponse(answer=answer, sources=sources)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error in chat query endpoint: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        answer = generate_answer(chunks, request.question, history)
+        chat_service.save_exchange(db, session_id, request.question, answer)
+        return answer
+    except Exception:
+        logger.exception("Chat generation failed")
+        raise HTTPException(502, "The response could not be completed. Please try again.")
+
+
+@router.post("/sessions/{session_id}/query/stream")
+def query_session_stream(session_id: str, request: ChatQueryRequest, db: Session = Depends(get_db), current_user: UserModel = Depends(get_current_user)):
+    history, chunks = prepare_query(db, current_user, session_id, request.question)
+
+    def event(name, data):
+        return f"event: {name}\ndata: {json.dumps(data)}\n\n"
+
+    def stream():
+        try:
+            answer = generate_answer(chunks, request.question, history)
+            chat_service.save_exchange(db, session_id, request.question, answer)
+        except Exception:
+            logger.exception("Streaming chat failed")
+            yield event("error", {"message": "The response could not be completed. Please try again."})
+            return
+        yield event("sources", {"sources": [source.model_dump(mode="json") for source in answer.sources]})
+        yield event("token", {"text": answer.answer})
+        yield event("completed", {"answer": answer.answer})
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

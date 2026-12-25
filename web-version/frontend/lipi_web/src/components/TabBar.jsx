@@ -11,11 +11,10 @@ export const TabBar = ({ tabs, activeTabId, onSelectTab, onCloseTab, onAddTab })
             <div 
               key={tab.id}
               className={`tab-item ${isActive ? 'active' : ''}`}
-              onClick={() => onSelectTab(tab.id)}
             >
-              <span className="tab-title" title={tab.name}>
+              <button type="button" className="tab-title" title={tab.name} aria-label={tab.name} aria-pressed={isActive} onClick={() => onSelectTab(tab.id)}>
                 {tab.name.length > 18 ? `${tab.name.substring(0, 15)}....pdf` : tab.name}
-              </span>
+              </button>
               <button 
                 className="tab-close-btn"
                 onClick={(e) => {

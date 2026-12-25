@@ -34,6 +34,11 @@ def get_vectorstore():
             field_name="metadata.document_id",
             field_schema=PayloadSchemaType.KEYWORD,
         )
+        client.create_payload_index(
+            collection_name=COLLECTION_NAME,
+            field_name="metadata.user_id",
+            field_schema=PayloadSchemaType.KEYWORD,
+        )
 
     try:
         return QdrantVectorStore(

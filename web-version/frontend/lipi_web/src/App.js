@@ -7,10 +7,11 @@ import { HomePage } from './pages/HomePage';
 import { SettingsView } from './pages/SettingsView';
 import { PdfViewer } from './pages/PdfViewer';
 import { AuthPage } from './pages/AuthPage';
-import { getToken, fetchDocuments, fetchUsage, uploadDocument, deleteDocument, logout } from './api';
+import { BackendWarmupGate } from './components/BackendWarmupGate';
+import { hasSession, fetchDocuments, fetchUsage, uploadDocument, deleteDocument, bulkDeleteDocuments, fetchDocumentStatus, renameDocument, logout } from './api';
 
 function App() {
-  const [isAuthenticated, setIsAuthenticated] = useState(!!getToken());
+  const [isAuthenticated, setIsAuthenticated] = useState(null);
   const [tabs, setTabs] = useState([]);
   const [activeTabId, setActiveTabId] = useState(null);
   const [activeView, setActiveView] = useState('documents');
@@ -35,6 +36,10 @@ function App() {
         size: d.chunk_count ? `${d.chunk_count} chunks` : '—',
         date: d.created_at ? new Date(d.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—',
         cloudUrl: d.cloud_url,
+        status: d.status,
+        progress: d.processing_progress,
+        stage: d.processing_stage,
+        failureReason: d.failure_reason,
       })));
     } catch (e) {
       console.error('[Lipi] Failed to load documents:', e);
@@ -45,6 +50,31 @@ function App() {
   useEffect(() => {
     if (isAuthenticated) loadDocuments();
   }, [isAuthenticated, loadDocuments]);
+
+  useEffect(() => {
+    const pending = recentDocs.filter((doc) => ['processing', 'deleting'].includes(doc.status));
+    if (!pending.length) return undefined;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      const statuses = await Promise.all(pending.map(async (doc) => {
+        try { return { id: doc.id, ...(await fetchDocumentStatus(doc.id)) }; } catch (_) { return null; }
+      }));
+      if (cancelled) return;
+      const byId = new Map(statuses.filter(Boolean).map(item => [item.id, item]));
+      const update = doc => {
+        const status = byId.get(doc.id);
+        return status ? { ...doc, status: status.status, progress: status.progress,
+          stage: status.stage, failureReason: status.failure_reason } : doc;
+      };
+      if (byId.size) {
+        setRecentDocs(docs => docs.filter(doc => byId.get(doc.id)?.status !== 'deleted').map(update));
+        setTabs(tabs => tabs.filter(doc => byId.get(doc.id)?.status !== 'deleted').map(update));
+        setOpenDoc(doc => doc && byId.get(doc.id)?.status !== 'deleted' ? update(doc) : null);
+        fetchUsage().then(value => { if (!cancelled) setUsage(value); }).catch(() => {});
+      }
+    }, 3000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, [recentDocs]);
 
   useEffect(() => {
     if (!isAuthenticated) return undefined;
@@ -109,6 +139,9 @@ function App() {
         date: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
         cloudUrl: result.cloud_url,
         fileObject: file,
+        status: result.status,
+        progress: result.processing_progress,
+        stage: result.processing_stage,
       };
       setRecentDocs((prev) => [newDoc, ...prev.filter(d => d.id !== newDoc.id)]);
       refreshUsage();
@@ -152,17 +185,43 @@ function App() {
   const handleDeleteDoc = async (docId) => {
     try {
       await deleteDocument(docId);
-      setRecentDocs((prev) => prev.filter((d) => d.id !== docId));
-      refreshUsage();
-      if (openDoc?.id === docId) handleGoHome();
-      setTabs((prev) => prev.filter((t) => t.id !== docId));
+      markDeleting([docId]);
     } catch (e) {
       alert(`Delete failed: ${e.message}`);
     }
   };
 
-  const handleLogout = () => {
-    logout();
+  const handleRenameDoc = async (docId, filename) => {
+    const updated = await renameDocument(docId, filename);
+    setRecentDocs((docs) => docs.map((doc) => doc.id === docId ? { ...doc, name: updated.filename } : doc));
+    setTabs((docs) => docs.map((doc) => doc.id === docId ? { ...doc, name: updated.filename } : doc));
+  };
+
+  const markDeleting = ids => {
+    setRecentDocs(documents => documents.map(doc => ids.includes(doc.id)
+      ? { ...doc, status: 'deleting', stage: 'Queued for deletion', failureReason: null } : doc));
+    if (openDoc && ids.includes(openDoc.id)) handleGoHome();
+    setTabs(tabs => tabs.filter(tab => !ids.includes(tab.id)));
+  };
+
+  const handleBulkDelete = async documentIds => {
+    try {
+      const result = await bulkDeleteDocuments(documentIds);
+      markDeleting(result.accepted_document_ids);
+    } catch (error) {
+      alert(error.message);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    hasSession().then(value => { if (active) setIsAuthenticated(value); })
+      .catch(() => { if (active) setIsAuthenticated(false); });
+    return () => { active = false; };
+  }, []);
+
+  const handleLogout = async () => {
+    try { await logout(); } catch (error) { alert(error.message); return; }
     setIsAuthenticated(false);
     setRecentDocs([]);
     setUsage(null);
@@ -173,8 +232,9 @@ function App() {
   const isHomePage = !openDoc && activeView === 'documents';
 
   // ── Auth Gate ──────────────────────────────────────────────
+  if (isAuthenticated === null) return <p role="status">Checking session…</p>;
   if (!isAuthenticated) {
-    return <AuthPage onAuthenticated={() => setIsAuthenticated(true)} />;
+    return <BackendWarmupGate><AuthPage onAuthenticated={() => setIsAuthenticated(true)} /></BackendWarmupGate>;
   }
 
   // ── Render ────────────────────────────────────────────────
@@ -228,6 +288,7 @@ function App() {
 
       {openDoc ? (
         <PdfViewer
+          key={openDoc.id}
           doc={openDoc}
           onClose={handleGoHome}
           isLeftSidebarOpen={showLeftSidebar}
@@ -248,6 +309,8 @@ function App() {
               onFileSelected={handleFileSelected}
               onOpenDoc={openInViewer}
               onDeleteDoc={handleDeleteDoc}
+              onRenameDoc={handleRenameDoc}
+              onBulkDelete={handleBulkDelete}
               docLoadError={docLoadError}
               onDismissError={() => setDocLoadError(null)}
             />

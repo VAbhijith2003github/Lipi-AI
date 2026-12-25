@@ -20,7 +20,7 @@ export const UploadZone = ({ onFileSelected }) => {
     setIsDragging(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
       const file = e.dataTransfer.files[0];
-      if (file.type === 'application/pdf' || file.name.endsWith('.pdf')) {
+      if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
         onFileSelected(file);
       } else {
         alert('Please drop a valid PDF document.');
@@ -41,7 +41,11 @@ export const UploadZone = ({ onFileSelected }) => {
   };
 
   return (
-    <div 
+    <div
+      role="button" tabIndex={0} aria-label="Open a PDF document"
+      onKeyDown={event => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); handleClick(); }
+      }}
       className={`upload-zone ${isDragging ? 'dragging' : ''}`}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}

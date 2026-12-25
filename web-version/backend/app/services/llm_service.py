@@ -1,58 +1,73 @@
 import os
-import logging
-import time
-from app.config import settings
-from app.rag.prompts import get_rag_prompt
+import re
+
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.messages import HumanMessage, AIMessage
+from pydantic import BaseModel, Field, StrictInt
 
-logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
+from app.config import settings
+from app.models.schemas import QueryResponse, SourceSchema
+from app.rag.prompts import get_rag_prompt
 
-# We will try gemini-3.6-flash since it's the correct model for the current SDKs
 CHAT_MODEL = "gemini-3.5-flash"
+ABSENT = "This information is not mentioned or provided in the document."
 
-def generate_answer(docs, question: str, chat_history: list = None) -> str:
-    api_key = settings.google_api_key or os.environ.get("GOOGLE_API_KEY")
-    
-    # Initialize LangChain's Gemini wrapper which handles auth, retries, and formatting natively
+
+class SupportedClaim(BaseModel):
+    text: str = Field(description="A single answer claim, without any page labels")
+    source_ids: list[StrictInt] = Field(description="IDs of passages that actually support this claim")
+
+
+class GroundedAnswer(BaseModel):
+    """Return only the answer facts and the source passages that support them."""
+
+    claims: list[SupportedClaim] = Field(description="Answer claims, or an empty list when the document does not support an answer")
+
+
+def resolve_answer(docs, result: GroundedAnswer) -> QueryResponse:
+    claims = []
+    used = {}
+    for claim in result.claims:
+        text = re.sub(r"\[(?:p\.|page)\s*\d+[^\]\n]*\]", "", claim.text, flags=re.I).strip()
+        if not text or ABSENT.lower() in text.lower() or not claim.source_ids:
+            continue
+        if any(source_id < 1 or source_id > len(docs) for source_id in claim.source_ids):
+            continue
+        sources = []
+        for source_id in dict.fromkeys(claim.source_ids):
+            doc = docs[source_id - 1]
+            page = doc.metadata.get("page")
+            if not isinstance(page, int) or page < 1:
+                continue
+            sources.append(SourceSchema(
+                document_id=doc.metadata.get("document_id", ""),
+                filename=doc.metadata.get("filename", ""),
+                page=page,
+                content=doc.page_content,
+                document_version_id=doc.metadata.get("document_version_id", "original"),
+                score=doc.metadata.get("retrieval_score"),
+            ))
+        if not sources:
+            continue
+        pages = dict.fromkeys(source.page for source in sources)
+        claims.append(f"{text} " + " ".join(f"[p. {page}]" for page in pages))
+        for source in sources:
+            used.setdefault((source.document_id, source.document_version_id, source.page), source)
+    return QueryResponse(answer="\n\n".join(claims) or ABSENT, sources=list(used.values()))
+
+
+def generate_answer(docs, question: str, chat_history=None) -> QueryResponse:
+    if not docs:
+        return QueryResponse(answer=ABSENT, sources=[])
     llm = ChatGoogleGenerativeAI(
-        model=CHAT_MODEL,
-        google_api_key=api_key,
-        temperature=0,
-        max_retries=3,
-        timeout=110,
-        transport="rest"
+        model=CHAT_MODEL, google_api_key=settings.google_api_key or os.environ.get("GOOGLE_API_KEY"),
+        temperature=0, max_retries=3, timeout=110, transport="rest",
     )
-
-    context = "\n\n".join(doc.page_content for doc in docs)
-    
-    prompt = get_rag_prompt()
-    formatted_prompt = prompt.invoke({"context": context, "question": question})
-    full_prompt_text = "\n".join(
-        m.content for m in (formatted_prompt.messages if hasattr(formatted_prompt, "messages") else [formatted_prompt])
-    )
-
-    messages = []
-    if chat_history:
-        for msg in chat_history:
-            if msg.role == "user":
-                messages.append(HumanMessage(content=msg.content))
-            else:
-                messages.append(AIMessage(content=msg.content))
-                
-    messages.append(HumanMessage(content=full_prompt_text))
-
-    try:
-        logger.info(f"Starting LLM invocation with model {CHAT_MODEL}...")
-        start_time = time.time()
-        
-        response = llm.invoke(messages)
-        
-        elapsed = time.time() - start_time
-        logger.info(f"LLM invocation completed successfully in {elapsed:.2f} seconds.")
-        return response.content
-    except Exception as e:
-        elapsed = time.time() - start_time
-        logger.error(f"LLM invocation failed after {elapsed:.2f} seconds. Error: {str(e)}", exc_info=True)
-        raise
+    context = "\n\n".join(f"[Source {i}]\n{doc.page_content}" for i, doc in enumerate(docs, 1))
+    messages = [
+        (HumanMessage if msg.role == "user" else AIMessage)(content=msg.content)
+        for msg in (chat_history or [])[-12:]
+    ]
+    messages.extend(get_rag_prompt().format_messages(context=context, question=question))
+    response = llm.invoke(messages, generation_config={"response_mime_type": "application/json"})
+    return resolve_answer(docs, GroundedAnswer.model_validate_json(response.content))

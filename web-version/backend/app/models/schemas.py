@@ -1,6 +1,6 @@
 from datetime import datetime
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import Column, String, Boolean, Integer, DateTime, ForeignKey, JSON
+from sqlalchemy import Column, String, Boolean, Integer, DateTime, ForeignKey, JSON, Text
 from sqlalchemy.orm import relationship
 from sqlalchemy.ext.declarative import declarative_base
 
@@ -31,6 +31,11 @@ class DocumentModel(Base):
     page_count = Column(Integer, default=0)
     chunk_count = Column(Integer, default=0)
     storage_bytes = Column(Integer, default=0, nullable=False)
+    status = Column(String, default="processing", nullable=False, index=True)
+    processing_progress = Column(Integer, default=0, nullable=False)
+    processing_stage = Column(String, nullable=True)
+    failure_reason = Column(Text, nullable=True)
+    deleted_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     
@@ -88,6 +93,7 @@ class ChatSessionModel(Base):
     id = Column(String, primary_key=True, index=True)
     user_id = Column(String, ForeignKey("users.id"))
     document_id = Column(String, ForeignKey("documents.id"))
+    document_version_id = Column(String, ForeignKey("document_versions.id"), nullable=True)
     title = Column(String, default="New Chat")
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -96,6 +102,22 @@ class ChatSessionModel(Base):
     document = relationship("DocumentModel", back_populates="chat_sessions")
     messages = relationship("ChatMessageModel", back_populates="session", cascade="all, delete-orphan")
 
+class BackgroundJobModel(Base):
+    __tablename__ = "background_jobs"
+
+    id = Column(String, primary_key=True, index=True)
+    kind = Column(String, nullable=False, index=True)
+    status = Column(String, nullable=False, default="queued", index=True)
+    document_id = Column(String, ForeignKey("documents.id"), nullable=True, index=True)
+    user_id = Column(String, ForeignKey("users.id"), nullable=True, index=True)
+    payload = Column(JSON, default=dict)
+    attempts = Column(Integer, default=0, nullable=False)
+    max_attempts = Column(Integer, default=3, nullable=False)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    started_at = Column(DateTime, nullable=True)
+    completed_at = Column(DateTime, nullable=True)
+
 class ChatMessageModel(Base):
     __tablename__ = "chat_messages"
 
@@ -103,6 +125,7 @@ class ChatMessageModel(Base):
     session_id = Column(String, ForeignKey("chat_sessions.id"))
     role = Column(String)  # "user" or "model"
     content = Column(String)
+    sources = Column(JSON, nullable=True, default=list)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     session = relationship("ChatSessionModel", back_populates="messages")
@@ -127,6 +150,24 @@ class DocumentResponse(BaseModel):
     page_count: int
     chunk_count: int
     created_at: datetime
+    status: str = "ready"
+    processing_progress: int = 100
+    processing_stage: str | None = None
+    failure_reason: str | None = None
+
+class DocumentUpdate(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+
+class DocumentStatusResponse(BaseModel):
+    document_id: str
+    status: str
+    progress: int
+    stage: str | None = None
+    failure_reason: str | None = None
+    retryable: bool = False
+
+class BulkDocumentRequest(BaseModel):
+    document_ids: list[str] = Field(min_length=1, max_length=100)
 
 class AnnotationRect(BaseModel):
     left: float = Field(ge=0, le=1)
@@ -172,13 +213,15 @@ class UsageResponse(BaseModel):
 
 class QueryRequest(BaseModel):
     document_id: str
-    question: str
+    question: str = Field(min_length=1, max_length=4_000)
 
 class SourceSchema(BaseModel):
     document_id: str
     filename: str
     page: int | None = None
     content: str
+    document_version_id: str | None = None
+    score: float | None = None
 
 class QueryResponse(BaseModel):
     answer: str
@@ -186,11 +229,13 @@ class QueryResponse(BaseModel):
 
 class ChatSessionCreate(BaseModel):
     document_id: str
+    document_version_id: str | None = None
     title: str | None = "New Chat"
 
 class ChatSessionResponse(BaseModel):
     id: str
     document_id: str
+    document_version_id: str | None = None
     title: str
     created_at: datetime
     updated_at: datetime
@@ -203,10 +248,11 @@ class ChatMessageResponse(BaseModel):
     session_id: str
     role: str
     content: str
+    sources: list[SourceSchema] = Field(default_factory=list)
     created_at: datetime
 
     class Config:
         from_attributes = True
 
 class ChatQueryRequest(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=4_000)
