@@ -2,6 +2,30 @@
 
 This guide details how the **Lipi AI** Windows installer (`Lipi-AI-Setup-1.0.1.exe`) is built, how it handles automated dependency bootstrap (Ollama & AI models), and how to compile new distributable builds.
 
+
+## Automatic updates on Windows
+
+Install `Lipi-AI-Setup-1.0.2-x64.exe` from the NSIS build once to enable
+automatic updates. If you already use the Inno Setup edition, choose a new
+installation folder for NSIS or uninstall the older edition first. The PDF
+library and settings remain under `%APPDATA%\LipiAI`.
+
+Lipi AI checks for stable GitHub releases after launch and periodically while
+it is running. Settings includes a manual check. If a newer release is found,
+Lipi downloads it in the background and installs it when you quit normally.
+Portable builds continue to work without automatic updates.
+
+To prepare an update, build the backend, increment the version in
+`frontend/package.json` and its lockfile, and run `npm run dist:win` from
+`frontend/`. The resulting installer, blockmap, and `latest.yml` belong to the
+same release. The Windows release workflow builds these assets for a matching
+`v<version>` tag and attaches them to a GitHub draft. Publish the draft after
+validating the artifacts. Existing installations cannot see draft releases.
+
+## Legacy Inno Setup build
+
+The following sections describe the earlier Inno Setup distribution.
+
 ---
 
 ## 🛠️ Build Pipeline Overview

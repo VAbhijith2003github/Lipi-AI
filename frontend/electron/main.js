@@ -22,12 +22,14 @@
 
 const { app, BrowserWindow, Menu, ipcMain, shell } = require('electron');
 const path = require('path');
-const { spawn, exec } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
+const { createUpdateController, supportsUpdates } = require('./updates');
 
 // Check if we're running in development mode
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 let backendProcess = null;
+let updates;
 
 function isTrustedRenderer(event) {
   const url = event.senderFrame?.url || '';
@@ -57,7 +59,22 @@ ipcMain.handle('desktop-session', async (event) => {
   const dataDirectory = isDev
     ? path.join(__dirname, '..', '..', 'backend')
     : path.join(process.env.APPDATA || app.getPath('home'), 'LipiAI');
-  return fs.promises.readFile(path.join(dataDirectory, '.desktop-session'), 'utf8');
+  try {
+    return await fs.promises.readFile(path.join(dataDirectory, '.desktop-session'), 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+});
+
+ipcMain.handle('updates:status', event => {
+  if (!isTrustedRenderer(event)) throw new Error('Untrusted renderer.');
+  return { ...(updates?.status() || { status: 'unsupported' }), appVersion: app.getVersion() };
+});
+
+ipcMain.handle('updates:check', event => {
+  if (!isTrustedRenderer(event)) throw new Error('Untrusted renderer.');
+  return updates?.check();
 });
 
 ipcMain.handle('get-open-file-arg', () => {
@@ -155,24 +172,10 @@ function startOllama() {
 function startBackend() {
   if (isDev) return;
 
-  // Search for the packaged backend executable in extraResources
-  const possiblePaths = [
-    path.join(process.resourcesPath, 'lipi-backend', 'lipi-backend.exe'),
-    path.join(process.resourcesPath, 'backend', 'lipi-backend', 'lipi-backend.exe'),
-    path.join(process.resourcesPath, 'backend', 'lipi-backend.exe'),
-    path.join(__dirname, '..', '..', 'backend', 'dist', 'lipi-backend', 'lipi-backend.exe')
-  ];
-
-  let backendExe = null;
-  const fs = require('fs');
-  for (const p of possiblePaths) {
-    if (fs.existsSync(p)) {
-      backendExe = p;
-      break;
-    }
-  }
-
-  if (backendExe) {
+  // This path matches electron-builder's extraResources destination. Old
+  // installations may retain a different backend beside the bundled one.
+  const backendExe = path.join(process.resourcesPath, 'backend', 'lipi-backend', 'lipi-backend.exe');
+  if (fs.existsSync(backendExe)) {
     console.log('[Electron] Launching backend executable:', backendExe);
     try {
       backendProcess = spawn(backendExe, [], {
@@ -202,7 +205,10 @@ function stopBackend() {
   if (backendProcess && backendProcess.pid) {
     console.log('[Electron] Terminating backend process PID:', backendProcess.pid);
     if (process.platform === 'win32') {
-      exec(`taskkill /pid ${backendProcess.pid} /T /F`, () => {});
+      // Updaters replace the backend executable after the desktop process exits.
+      spawnSync('taskkill', ['/pid', String(backendProcess.pid), '/T', '/F'], {
+        windowsHide: true, stdio: 'ignore', timeout: 5000,
+      });
     } else {
       backendProcess.kill('SIGTERM');
     }
@@ -257,9 +263,18 @@ function createWindow() {
 
 // ---- App Lifecycle ----
 app.whenReady().then(() => {
+  if (app.isPackaged && process.platform === 'win32') app.setAppUserModelId('com.lipiai.app');
   startOllama();
   startBackend();
   createWindow();
+  if (supportsUpdates(app, process.resourcesPath, process.execPath, process.env)) {
+    const { autoUpdater } = require('electron-updater');
+    updates = createUpdateController(autoUpdater, state => {
+      for (const window of BrowserWindow.getAllWindows()) {
+        window.webContents.send('updates:status', { ...state, appVersion: app.getVersion() });
+      }
+    });
+  }
 });
 
 // Quit the app when all windows are closed (except on macOS)

@@ -1,6 +1,6 @@
 {
   "name": "lipi-ai",
-  "version": "1.0.1",
+  "version": "1.0.3",
   "description": "Lipi AI - Smart Document Assistant",
   "main": "electron/main.js",
   "scripts": {
@@ -9,12 +9,14 @@
     "dev": "concurrently \"npm run dev:vite\" \"npm run dev:electron\"",
     "build": "vite build",
     "preview": "vite preview",
-    "package:electron": "npm run build && electron-builder --win nsis portable"
+    "package:electron": "npm run build && electron-builder --win nsis portable --publish never",
+    "dist:win": "npm run build && electron-builder --win nsis --x64 --publish never && node scripts/verify-release.cjs"
   },
   "keywords": [],
   "author": "Lipi AI",
   "license": "ISC",
   "dependencies": {
+    "electron-updater": "^6.8.12",
     "katex": "^0.18.4",
     "pdfjs-dist": "^4.4.168",
     "react": "^19.2.7",
@@ -38,12 +40,14 @@
     "productName": "Lipi AI",
     "npmRebuild": false,
     "nodeGypRebuild": false,
+    "publish": [{ "provider": "github", "owner": "VAbhijith2003github", "repo": "Lipi-AI" }],
     "directories": {
       "output": "dist-electron"
     },
     "files": [
       "dist/**/*",
       "electron/**/*",
+      "icon.png",
       "package.json"
     ],
     "extraResources": [
@@ -56,14 +60,19 @@
       }
     ],
     "win": {
-      "signAndEditExecutable": false,
+      "icon": "icon.ico",
       "target": [
         "nsis",
         "portable"
       ]
     },
     "nsis": {
+      "artifactName": "Lipi-AI-Setup-${version}-${arch}.${ext}",
+      "installerIcon": "icon.ico",
+      "uninstallerIcon": "icon.ico",
       "oneClick": false,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true

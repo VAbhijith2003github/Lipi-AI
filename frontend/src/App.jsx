@@ -15,6 +15,7 @@ const API_BASE = `${API_ORIGIN}/api`;
 
 async function desktopFetch(url, options = {}) {
   const token = await window.electron.getDesktopSession();
+  if (!token) throw new Error('The Lipi AI backend did not start. Restart Lipi AI and try again.');
   return fetch(url, { ...options, headers: { ...options.headers, 'X-Lipi-Session': token } });
 }
 
@@ -27,6 +28,7 @@ import lipiLogo from './icon.png';
 
 function App() {
   const [isAppLoading, setIsAppLoading] = useState(true);
+  const [updateInfo, setUpdateInfo] = useState(null);
   const [hasGeminiKey, setHasGeminiKey] = useState(false);
   const geminiKeyInput = useRef(null);
   const [pdfFile, setPdfFile] = useState(null);
@@ -52,6 +54,19 @@ function App() {
 
   const [inputValue, setInputValue] = useState('');
   const [toast, setToast] = useState(null);
+
+  useEffect(() => {
+    if (!window.electron?.getUpdateStatus) return undefined;
+    let active = true;
+    window.electron.getUpdateStatus().then(info => { if (active) setUpdateInfo(info); }).catch(() => {});
+    const unsubscribe = window.electron.onUpdateStatus(info => {
+      setUpdateInfo(info);
+      if (info.status === 'ready') setToast({
+        type: 'info', message: `Lipi AI ${info.version} is ready to install when you quit.`,
+      });
+    });
+    return () => { active = false; unsubscribe(); };
+  }, []);
 
   // Search by Keyword States
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -144,13 +159,13 @@ function App() {
   useEffect(() => {
     let active = true;
     let retries = 0;
-    const MAX_RETRIES = 40; // ~16 seconds at 400ms intervals
+    const MAX_RETRIES = 120; // Allow up to 48 seconds for a cold backend start.
 
     const checkBackend = async () => {
       try {
         const res = await fetch(`${API_ORIGIN}/`);
         const identity = res.ok ? await res.json() : null;
-        if (res.ok && identity?.app === 'lipi-ai-desktop' && active) {
+        if (res.ok && identity?.app === 'lipi-ai-desktop' && active && await window.electron.getDesktopSession()) {
           // Immediately unblock app loading so PDF is viewable
           setIsAppLoading(false);
 
@@ -231,7 +246,7 @@ function App() {
       if (retries >= MAX_RETRIES) {
         setIsAppLoading(false);
         showToast(
-          'Could not connect to the Lipi AI backend after 16 seconds. Please restart the application.',
+          'The Lipi AI backend did not start. Restart Lipi AI and try again.',
           'error'
         );
         return;
@@ -1342,6 +1357,24 @@ function App() {
                       View Setup Guide
                     </button>
                   </div>
+
+                  {updateInfo && <div className="settings-group">
+                    <div className="settings-label">App updates</div>
+                    <div className="settings-hint" role="status">
+                      Version {updateInfo.appVersion}. {({
+                        idle: 'Updates are checked automatically.', checking: 'Checking for updates…',
+                        current: 'You’re up to date.', downloading: `Downloading version ${updateInfo.version}…`,
+                        ready: `Version ${updateInfo.version} will install when you quit Lipi AI.`,
+                        error: 'Could not check or download an update. Try again later.',
+                        unsupported: 'Automatic updates require the Windows NSIS installation.',
+                      })[updateInfo.status]}
+                    </div>
+                    {updateInfo.status !== 'unsupported' && <button className="action-chip"
+                      disabled={['checking', 'downloading', 'ready'].includes(updateInfo.status)}
+                      onClick={() => window.electron.checkForUpdates().catch(() => {
+                        setUpdateInfo(previous => ({ ...previous, status: 'error' }));
+                      })}>Check for updates</button>}
+                  </div>}
 
                   <div className="settings-group" style={{ marginTop: '24px', borderTop: '1px solid var(--border-color)', paddingTop: '20px' }}>
                     <label className="settings-label" style={{ color: 'var(--accent-red)' }}>Danger Zone</label>
